@@ -1,0 +1,26 @@
+# Why a time window loses transforms
+
+The [TF paper, section on transform listening](https://mirrors.osuosl.org/pub/ros/ros_wiki_mirror/attachments/Papers%282f%29TePRA2013_Foote/TePRA2013_Foote.pdf) explains interpolation between samples from unsynchronized publishers. The [Jazzy time cache](https://github.com/ros2/geometry2/blob/jazzy/tf2/src/cache.cpp) accepts an exact time or interpolates between its nearest neighbors. Zero requests the latest value. Bagframe rejects zero and negative sensor stamps to avoid a clip-dependent lookup.
+
+## Procedure
+
+1. Read the selected messages by MCAP log time. Collect their `Header.frame_id` and exact integer `stamp`.
+2. Scan both TF topics. Track the parent and static status of every child. Keep transforms within the range of requested stamps plus the nearest one on each side for each child. Record order can differ from stamp order. No outside sample further from the range can be a closer interpolation neighbor.
+3. Find the path to the target. For a static edge keep one supporting message. For a dynamic edge keep an exact sample or both bracketing samples. On sibling branches also preserve reachable shared ancestors used by [BufferCore](https://github.com/ros2/geometry2/blob/jazzy/tf2/src/buffer_core.cpp) to preserve the numerical composition order.
+4. Write the union of whole original TF envelopes with selected sensor records in log-time order. Nothing is extrapolated, restamped or synthesized. Multiple useful samples can share a single envelope. The method does not solve a minimum set-cover problem.
+
+The implementation rejects changing parents, cycles, invalid transforms, conflicting static poses, conflicting duplicate stamps retained for a lookup, disconnections and incomplete brackets. It assumes a stable tree and one coherent time domain per input. A clock reset in a concatenated file can violate those assumptions. [PhysFrame §4.2.3](https://arxiv.org/pdf/2106.11266) describes related classes of frame errors in ROS programs.
+
+## Input and cost
+
+Use a trusted, closed, chunk-indexed MCAP with the `ros2` profile, summary channels, statistics and plain CDR v1. Observations must start with `std_msgs/Header header` in a ROS 2 message schema. The two TF topics must contain `tf2_msgs/msg/TFMessage`. No schema code is generated. Only the header is interpreted on the sensor side.
+
+One complete TF scan is necessary for this implementation. A static transform might be recorded anywhere. MCAP chunks often interleave video and transforms, so the scan can decompress large amounts of data. Memory scales with selected observations, TF samples inside their stamp span, frame count and the MCAP reader's working set. The output is staged beside the destination and installed via a hard link without replacing an existing file.
+
+## Related tools
+
+- [MCAP filter](https://github.com/foxglove/mcap/blob/4b0a12b0e/rust/cli/src/rewrite/single.rs#L109-L168) has an indexed reverse search for the latest message per channel. Use it for ordinary time cropping and simple latched data.
+- [bagwiz trim](https://github.com/tier4/bagwiz/blob/main/docs/commands/trim.md) supports header and receive-time windows. [PhysicalFleet](https://physicalfleet.io/ros-tools/rosbag-editor) includes earlier latched topics. The published benchmark exercises the official CLI and the specified padding strategies.
+- [rosbag2 #2333](https://github.com/ros2/rosbag2/issues/2333) discusses the cost of recovering prior state during seeks. [Recording-time repetition](https://github.com/ros2/rosbag2#repeating-transient-local-messages-on-split-and-snapshot) is useful when you control collection.
+
+Only the offline reproduction test quantifies this project's behavior. These references do not establish how often users encounter a broken lookup.

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 974 314" role="img" aria-labelledby="title desc">
+<title id="title">Three original transforms locate one IMU observation</title>
+<desc id="desc">In ETH3D Plant, one TF sample for the sensor is exactly on time. For the ego frame the two needed updates are 16.755 milliseconds earlier and 20.108 milliseconds later.</desc>
+<rect width="974" height="314" rx="14" fill="#101e2a"/>
+<g font-family="system-ui, sans-serif" fill="#f9fbfd">
+<text x="34" y="45" font-size="23" font-weight="bold">One observation. Three supporting transforms.</text>
+<text x="939" y="44" text-anchor="end" font-size="14" fill="#9cbbcd">ETH3D  /  PLANT 1</text>
+<g stroke="#34495a" stroke-width="1.5"><path d="M35 67H939 M215 118H925 M215 181H925 M215 244H925"/></g>
+<path stroke="#8eafc4" stroke-dasharray="4 6" d="M539 81V265"/>
+<g font-family="monospace" font-size="17">
+<text x="34" y="124">IMU sample</text>
+<text x="34" y="187">ego ← IMU</text>
+<text x="34" y="250">root ← ego</text>
+<text x="561" y="124" fill="#fbc16f">t = 0</text>
+<text x="561" y="187" fill="#5fe5ce">exact stamp</text>
+<g fill="#b5d3e2" text-anchor="middle"><text x="271" y="285">−16.755 ms</text><text x="861" y="285">+20.108 ms</text></g>
+</g>
+<rect x="530" y="109" width="18" height="18" rx="4" fill="#fbc16f"/>
+<path stroke="#5fe5ce" stroke-width="3" d="M271 244H861"/>
+<g fill="#5fe5ce" stroke="#10202b" stroke-width="3"><circle cx="539" cy="181" r="10"/><circle cx="271" cy="244" r="10"/><circle cx="861" cy="244" r="10"/></g>
+<path d="M539 236l8 8-8 8-8-8z" fill="#101e2a" stroke="#5fe5ce" stroke-width="2"/>
+<text x="539" y="285" fill="#5fe5ce" text-anchor="middle" font-size="15">interpolate here</text>
+</g></svg>
