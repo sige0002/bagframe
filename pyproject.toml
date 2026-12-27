@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bagframe"
-version = "0.1.0"
-description = "Cut a ROS 2 MCAP down to selected observations and their original TF interpolation samples."
+version = "0.2.0"
+description = "Extract ROS 2 MCAP snapshots at a command or timestamp, with camera previews and optional offline TF."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

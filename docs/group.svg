@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="278" viewBox="0 0 940 278" role="img" aria-labelledby="title desc">
+  <title id="title">Four cameras and a joint sample at DualArx command 2100</title>
+  <desc id="desc">The latest joint sample puts the header span at 54.043 milliseconds. A joint sample 30 milliseconds earlier keeps the same four cameras and fits the shortest interval of 32 milliseconds. Positions are relative to the earliest camera header.</desc>
+  <rect width="940" height="278" rx="14" fill="#f4f6f5"/>
+  <g font-family="system-ui, sans-serif" font-size="16" fill="#183541">
+    <text x="26" y="33" font-size="20" font-weight="650">DualArx · command #2100</text>
+    <g transform="translate(543 26)">
+      <circle r="6" fill="#276186"/><text x="13" y="6">Camera header</text>
+      <path d="M174 -8l8 8-8 8-8-8z" fill="#7e4ca6"/><text x="190" y="6">Joint state header</text>
+    </g>
+    <path d="M200 67v146M290 67v146M380 67v146M470 67v146M650 67v146M740 67v146" stroke="#d4dfe1" stroke-width="1"/>
+    <path d="M560 66v147" stroke="#a45b18" stroke-dasharray="3 4" stroke-width="2"/>
+    <text x="560" y="60" fill="#8d4c16" text-anchor="middle" font-size="14">40 ms limit</text>
+    <text x="26" y="104">Latest per topic</text>
+    <text x="26" y="182">Grouped by time</text>
+    <path d="M200 99h486.387" stroke="#bd6a29" stroke-width="7" stroke-linecap="round"/>
+    <path d="M200 177h288" stroke="#00836b" stroke-width="7" stroke-linecap="round"/>
+    <g fill="#276186" stroke="#fff" stroke-width="2">
+      <circle cx="200" cy="99" r="8"/><circle cx="254" cy="99" r="8"/>
+      <circle cx="371" cy="99" r="8"/><circle cx="488" cy="99" r="8"/>
+      <circle cx="200" cy="177" r="8"/><circle cx="254" cy="177" r="8"/>
+      <circle cx="371" cy="177" r="8"/><circle cx="488" cy="177" r="8"/>
+    </g>
+    <path d="M686.387 89l10 10-10 10-10-10zM416.390 167l10 10-10 10-10-10z" fill="#7e4ca6" stroke="#fff" stroke-width="2"/>
+    <g font-size="21" font-weight="650" text-anchor="end">
+      <text x="906" y="106" fill="#92470b">54.04 ms</text><text x="906" y="184" fill="#006951">32.00 ms</text>
+    </g>
+    <g text-anchor="middle" font-size="14">
+      <text x="200" y="232">0</text><text x="290" y="232">10</text><text x="380" y="232">20</text>
+      <text x="470" y="232">30</text><text x="560" y="232">40</text><text x="650" y="232">50</text><text x="740" y="232">60</text>
+      <text x="470" y="260">Milliseconds since the earliest camera header</text>
+    </g>
+  </g>
+</svg>

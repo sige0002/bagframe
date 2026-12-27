@@ -8,6 +8,7 @@ import re
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import NamedTuple
 
@@ -15,11 +16,11 @@ from mcap.reader import make_reader
 from mcap.writer import Writer
 
 from . import cdr
-from .seek import Match, nearest
+from .seek import Match, Selection, frame_message, select, summarize
 from .tree import MissingTransform, Tree
 
-TF = "tf2_msgs/msg/TFMessage"
-LASER = "sensor_msgs/msg/LaserScan"
+TF = "tf2_msgs/TFMessage"
+LASER = "sensor_msgs/LaserScan"
 
 
 class Row(NamedTuple):
@@ -46,7 +47,7 @@ def _row(message, order=0):
 class Report:
     start_ns: int
     end_ns: int
-    target: str
+    target: str | None
     sensors: dict[str, int]
     paths: list[dict]
     tf_messages: int
@@ -57,6 +58,7 @@ class Report:
     last_log_ns: int
     matches: list[Match] = field(default_factory=list)
     coverage_end_ns: int | None = None
+    selection: Selection | None = None
 
 
 def _metadata(reader):
@@ -75,8 +77,12 @@ def _wire(meta, channel):
     return schema
 
 
-def _sensor(meta, channel):
-    schema = _wire(meta, channel)
+def _message_type(schema):
+    """MCAP writers use both pkg/msg/Type and pkg/Type names."""
+    return schema.name.replace("/msg/", "/")
+
+
+def _has_header(schema):
     if schema.encoding == "ros2msg":
         for line in schema.data.splitlines():
             line = line.partition(b"#")[0].strip()
@@ -88,9 +94,44 @@ def _sensor(meta, channel):
                 and fields[0] in (b"std_msgs/Header", b"std_msgs/msg/Header")
                 and fields[1] == b"header"
             ):
-                return
+                return True
             break
-    raise ValueError(f"{channel.topic} needs ros2msg with a leading std_msgs/Header header")
+    return False
+
+
+def _sensor(meta, channel):
+    if not _has_header(_wire(meta, channel)):
+        raise ValueError(f"{channel.topic} needs ros2msg with a leading std_msgs/Header header")
+
+
+def _names(topics):
+    names = [topics] if isinstance(topics, str) else list(dict.fromkeys(topics))
+    if not all(isinstance(name, str) and name for name in names):
+        raise ValueError("Expected nonempty names")
+    return names
+
+
+def _by_type(meta, keep_types, excluded):
+    """Choose complete topics. Do not let an unrequested schema slip into a clip."""
+    wanted = {name.replace("/msg/", "/") for name in keep_types}
+    available = {}
+    for ch in meta.channels.values():
+        if ch.topic in excluded:
+            continue
+        schema = meta.schemas.get(ch.schema_id)
+        name = _message_type(schema) if schema else None
+        available.setdefault(ch.topic, set()).add(name)
+    found = set()
+    selected = []
+    for topic, names in available.items():
+        if names & wanted:
+            if len(names) != 1:
+                raise ValueError(f"Multiple schemas on --keep-type topic {topic}")
+            selected.append(topic)
+            found.update(names)
+    if wanted - found:
+        raise ValueError(f"No topics of type {sorted(wanted - found)}")
+    return selected
 
 
 def _index(reader, meta, dynamic, static, bounds):
@@ -98,7 +139,7 @@ def _index(reader, meta, dynamic, static, bounds):
         raise ValueError("TF topics must be distinct")
     links = Tree[Row](bounds)
     for ch in meta.channels.values():
-        if ch.topic in (dynamic, static) and _wire(meta, ch).name != TF:
+        if ch.topic in (dynamic, static) and _message_type(_wire(meta, ch)) != TF:
             raise ValueError(f"Expected {TF} on {ch.topic}")
     records = reader.iter_messages(topics=[dynamic, static], log_time_order=False)
     for i, (_, ch, msg) in enumerate(records):
@@ -158,17 +199,24 @@ def describe(source, *, dynamic="/tf", static="/tf_static"):
         tree = _index(reader, meta, dynamic, static, (0, 0))
         stat = meta.statistics
         topics = Counter()
+        keepable = {}
         for ch in meta.channels.values():
             if ch.topic not in (dynamic, static):
                 try:
-                    _sensor(meta, ch)
+                    schema = _wire(meta, ch)
                 except ValueError:
                     continue
-                topics[ch.topic] += stat.channel_message_counts.get(ch.id, 0)
+                n = stat.channel_message_counts.get(ch.id, 0)
+                keepable.setdefault(ch.topic, []).append(
+                    {"schema": schema.name, "messages": n, "header": _has_header(schema)}
+                )
+                if _has_header(schema):
+                    topics[ch.topic] += n
         return {
             "start_ns": stat.message_start_time,
             "last_ns": stat.message_end_time,
             "topics": dict(topics),
+            "keepable": keepable,
             "frames": {
                 k: {"parent": v.parent, "static": v.static, "samples": v.count}
                 for k, v in sorted(tree.links.items())
@@ -179,7 +227,8 @@ def describe(source, *, dynamic="/tf", static="/tf_static"):
 class Recording:
     """Reuse a full TF history for repeated queries on one closed, local file.
 
-    The index retains whole TF messages, but no sensor payloads or open file.
+    The first TF query indexes whole TF messages. No sensor payloads or open
+    file are kept between calls. Queries using only keep do not scan TF.
     Use the standalone cut() for one-off queries or limited memory.
     """
 
@@ -187,10 +236,14 @@ class Recording:
         self._source = Path(source).absolute()
         self._topics = dynamic, static
         self._headers = {}
+        self._anchors = {}
+        self._tree = None
+        if dynamic == static:
+            raise ValueError("TF topics must be distinct")
         with self._source.open("rb") as f:
             self._version = _version(f)
             reader = make_reader(f, validate_crcs=True)
-            self._tree = _index(reader, _metadata(reader), dynamic, static, None)
+            _metadata(reader)
             self._check(f)
 
     def _check(self, f):
@@ -207,8 +260,11 @@ def cut(
     source,
     output=None,
     *,
-    topics,
-    target,
+    topics=(),
+    target=None,
+    keep=(),
+    keep_types=(),
+    anchor=None,
     start_ns=None,
     end_ns=None,
     frame=None,
@@ -218,6 +274,9 @@ def cut(
     at_offset_ns=None,
     stamp_ns=None,
     within_ns=None,
+    past=False,
+    sync_within_ns=None,
+    max_stamp_age_ns=None,
     span_ns=None,
     laser_span=False,
     dynamic="/tf",
@@ -228,21 +287,49 @@ def cut(
     Use at_offset_ns (relative to first log time), at_ns (absolute log),
     or stamp_ns (absolute sensor time) for one nearest message per topic.
     within_ns is an inclusive tolerance, default 50 ms. The earlier time wins.
+    For log queries, keep and keep_types copy additional topics without TF.
+    With anchor and frame, keep the exact indexed anchor message and query
+    other topics at its log time. Header bounds apply only to those other topics.
+    past=True restricts data to [query-within_ns, query] by MCAP log time.
+    sync_within_ns jointly chooses a group with bounded ROS header span.
+    max_stamp_age_ns also bounds header ages against the request. These two
+    options require past=True and valid, comparable ROS header timestamps.
     span_ns extends TF coverage after each header. laser_span derives it from
     the number of rays and time_increment of each LaserScan.
 
     The sensor header selects TF samples. All time arguments are integer
     nanoseconds. Omitting output performs the exact same dependency analysis.
     """
-    target = cdr.name(target)
-    topics = [topics] if isinstance(topics, str) else list(dict.fromkeys(topics))
+    topics, keep, keep_types = _names(topics), _names(keep), _names(keep_types)
     if (
-        not topics
-        or not all(isinstance(t, str) and t for t in topics)
-        or {dynamic, static}.intersection(topics)
+        not (topics or keep or keep_types)
+        or {dynamic, static}.intersection(topics + keep)
         or dynamic == static
     ):
         raise ValueError("Select sensor topics distinct from the two TF topics")
+    if topics:
+        if target is None:
+            raise ValueError("Set --target for transformed topics, or use --keep without TF")
+        target = cdr.name(target)
+    elif target is not None or span_ns is not None or laser_span:
+        raise ValueError("A TF target or span requires at least one transformed topic")
+    if type(past) is not bool:
+        raise ValueError("Expected a boolean for past")
+    if anchor is not None:
+        if not isinstance(anchor, str) or not anchor or anchor in (dynamic, static):
+            raise ValueError("Select a non-TF anchor topic")
+        if frame is None or any(x is not None for x in (stamp_ns, at_ns, at_offset_ns)):
+            raise ValueError("--anchor requires --frame and no other time selector")
+        _ns(frame, "frame index")
+    elif (past or keep or keep_types) and at_ns is None and at_offset_ns is None:
+        raise ValueError("--past, --keep and --keep-type require --at, --at-ns or --anchor")
+    need_stamp = sync_within_ns is not None or max_stamp_age_ns is not None
+    if need_stamp and not past:
+        raise ValueError("--sync-within and --max-stamp-age require --past")
+    if sync_within_ns is not None:
+        _ns(sync_within_ns, "maximum header span")
+    if max_stamp_age_ns is not None:
+        _ns(max_stamp_age_ns, "maximum header age")
     path = Path(output) if output is not None else None
     if path is not None and os.path.lexists(path):
         raise FileExistsError(f"Refusing to replace {path}")
@@ -255,23 +342,44 @@ def cut(
             cached._check(f)
         reader = make_reader(f, validate_crcs=True)
         meta = _metadata(reader)
-        unknown = set(topics) - {c.topic for c in meta.channels.values()}
+        if keep_types:
+            keep = _names(keep + _by_type(meta, keep_types, (dynamic, static, anchor)))
+        if duplicate := set(topics) & set(keep):
+            raise ValueError(f"Select either --topic or --keep for {sorted(duplicate)}")
+        all_topics = topics + keep
+        if anchor in all_topics:
+            raise ValueError("Choose an anchor distinct from the requested observations")
+        if sync_within_ns is not None and len(all_topics) < 2:
+            raise ValueError("--sync-within requires at least two topics")
+        requested_topics = all_topics + ([anchor] if anchor else [])
+        unknown = set(requested_topics) - {c.topic for c in meta.channels.values()}
         if unknown:
             raise ValueError(f"Missing topics: {sorted(unknown)}")
         for ch in meta.channels.values():
-            if ch.topic in topics:
+            if ch.topic in topics or (need_stamp and ch.topic in keep):
                 _sensor(meta, ch)
+            elif ch.topic in keep or ch.topic == anchor:
+                _wire(meta, ch)
+        if cached and topics and cached._tree is None:
+            cached._tree = _index(reader, meta, dynamic, static, None)
         selected = None
         matches = []
         clock = "header" if stamp_ns is not None else "log"
         requested = None
+        anchor_tie = 0
+        if anchor is not None:
+            anchor_index = frame
+            msg, anchor_tie = frame_message(
+                reader, anchor, frame, cached._anchors if cached else None
+            )
+            at_ns, frame = msg.log_time, None
         seeks = [v for v in (at_ns, at_offset_ns, stamp_ns) if v is not None]
         if span_ns is not None:
             _ns(span_ns, "TF span")
         if type(laser_span) is not bool or (laser_span and span_ns is not None):
             raise ValueError("Choose either a fixed TF span or LaserScan timing")
         if laser_span and not any(
-            ch.topic in topics and _wire(meta, ch).name == LASER
+            ch.topic in topics and _message_type(_wire(meta, ch)) == LASER
             for ch in meta.channels.values()
         ):
             raise ValueError("--laser-span needs a sensor_msgs/msg/LaserScan topic")
@@ -290,14 +398,20 @@ def cut(
                 requested += meta.statistics.message_start_time
             if requested >= 1 << 64 or (clock == "header" and not requested):
                 raise ValueError("Query time outside the supported clock range")
-            selected = nearest(
+            within_ns = 50_000_000 if within_ns is None else within_ns
+            selected = select(
                 reader,
-                topics,
+                all_topics,
                 requested,
-                50_000_000 if within_ns is None else within_ns,
+                within_ns,
                 clock,
                 _row,
                 cached._headers if cached else None,
+                anchor=anchor,
+                anchor_tie=anchor_tie,
+                past=past,
+                sync_within=sync_within_ns,
+                max_stamp_age=max_stamp_age_ns,
             )
             start_ns, end_ns = selected[0].log, selected[-1].log + 1
         elif frame is not None:
@@ -306,12 +420,8 @@ def cut(
                 x is not None for x in (start_ns, end_ns, offset_ns, duration_ns)
             ):
                 raise ValueError("A frame index needs exactly one topic and no time window")
-            for i, (_, _, msg) in enumerate(reader.iter_messages(topics=topics)):
-                if i == frame:
-                    selected = [_row(msg)]
-                    break
-            if selected is None:
-                raise ValueError(f"No frame {frame} on {topics[0]}")
+            message, _ = frame_message(reader, topics[0], frame)
+            selected = [_row(message)]
             start_ns, end_ns = selected[0].log, selected[0].log + 1
         else:
             if offset_ns is not None:
@@ -347,23 +457,51 @@ def cut(
         first, last = end_ns, start_ns
         queries = []
         for row in observations():
-            topic = meta.channels[row.channel].topic
-            stamp, sensor = cdr.header(row.data)
+            channel = meta.channels[row.channel]
+            topic = channel.topic
             counts[topic] += 1
             first, last = min(first, row.log), max(last, row.log)
-            duration = span_ns or 0
-            if laser_span and _wire(meta, meta.channels[row.channel]).name == LASER:
-                duration = cdr.laser_span(row.data)
-            until = stamp + duration
-            _ns(until, "end of TF interval")
+            schema = _wire(meta, channel)
+            if topic in keep or topic == anchor:
+                stamp, sensor = (
+                    cdr.raw_header(row.data) if _has_header(schema) else (None, None)
+                )
+                until = None
+            else:
+                stamp, sensor = cdr.header(row.data)
+                duration = span_ns or 0
+                if laser_span and _message_type(schema) == LASER:
+                    duration = cdr.laser_span(row.data)
+                until = stamp + duration
+                _ns(until, "end of TF interval")
+                queries.append((stamp, sensor, topic, until))
             if requested is not None:
                 delta = (stamp if clock == "header" else row.log) - requested
-                matches.append(Match(topic, clock, requested, row.log, stamp, delta, until))
-            queries.append((stamp, sensor, topic, until))
-        if empty := set(topics) - set(counts):
+                matches.append(
+                    Match(
+                        topic,
+                        clock,
+                        requested,
+                        row.log,
+                        stamp,
+                        delta,
+                        until,
+                        sensor,
+                        row.publish,
+                        row.channel,
+                        row.seq,
+                        schema.name,
+                        sha256(row.data).hexdigest(),
+                        anchor_frame=anchor_index if topic == anchor else None,
+                    )
+                )
+        if empty := set(requested_topics) - set(counts):
             raise ValueError(f"No observations in this window for {sorted(empty)}")
-        bounds = min(queries)[0], max(q[3] for q in queries)
-        tree = cached._tree if cached else _index(reader, meta, dynamic, static, bounds)
+        coverage_end = None
+        if queries:
+            coverage_end = max(q[3] for q in queries)
+            bounds = min(queries)[0], coverage_end
+            tree = cached._tree if cached else _index(reader, meta, dynamic, static, bounds)
         for stamp, sensor, topic, until in queries:
             try:
                 ids = tree.required(sensor, target, stamp, until)
@@ -385,6 +523,11 @@ def cut(
                     ],
                 }
         tf = sorted(needed, key=lambda r: (r.log, r.order))
+        selection = None
+        if requested is not None:
+            selection = summarize(
+                matches, tf, past, within_ns, sync_within_ns, max_stamp_age_ns
+            )
         if tf:
             first, last = min(first, tf[0].log), max(last, tf[-1].log)
         if path is not None:
@@ -405,5 +548,6 @@ def cut(
             first,
             last,
             matches,
-            bounds[1],
+            coverage_end,
+            selection,
         )

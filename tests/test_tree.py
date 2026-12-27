@@ -30,6 +30,7 @@ def test_conflicts(case):
             1,
         )
         t.seal()
+        t.required("b", "a", 10)
 
 
 def test_earliest_and_latest():

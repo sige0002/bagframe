@@ -67,6 +67,8 @@ def verify(source, clips, many=False):
     total = 0
     if many:
         counts = {"pad50": 0, "batch": 0}
+        if (clips / "1-seed").is_dir():
+            counts["seed"] = 0
         files = sorted((clips / "1-batch").glob("*.mcap"))
         required = "batch"
     else:

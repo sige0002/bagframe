@@ -21,24 +21,31 @@ class Link(Generic[T]):
     static: bool
     stamps: list[int] = field(default_factory=list)
     ids: list[T] = field(default_factory=list)
+    conflicts: set[int] = field(default_factory=set)
 
     before: int | None = None
     after: int | None = None
     count: int = 0
+
+    def sample(self, child: str, i: int) -> T:
+        stamp = self.stamps[i]
+        if stamp in self.conflicts:
+            raise MissingTransform(f"Conflicting poses for {child} (at {stamp} ns)")
+        return self.ids[i]
 
     def supports(self, child: str, t: int) -> tuple[T, ...]:
         if self.static:
             return (self.ids[0],)
         pos = bisect_left(self.stamps, t)
         if pos < len(self.stamps) and self.stamps[pos] == t:
-            return (self.ids[pos],)
+            return (self.sample(child, pos),)
         if pos == 0 or pos == len(self.stamps):
             side = "earlier" if not pos else "later"
             raise MissingTransform(
                 f"{self.parent} <- {child} needs a sample on the {side} side at {t} ns. "
                 f"Retained bounds [{self.stamps[0]}, {self.stamps[-1]}] ns"
             )
-        return self.ids[pos - 1], self.ids[pos]
+        return self.sample(child, pos - 1), self.sample(child, pos)
 
 
 class Tree(Generic[T]):
@@ -51,6 +58,10 @@ class Tree(Generic[T]):
 
     def add(self, tf: Transform, static: bool, index: T):
         child = tf.child
+        if not static and tf.stamp < 0:
+            raise MissingTransform(
+                f"Negative dynamic TF timestamp for {child} at {tf.stamp} ns"
+            )
         link = self.links.get(child)
         if link is None:
             self.links[child] = link = Link(tf.parent, static)
@@ -70,6 +81,7 @@ class Tree(Generic[T]):
                         return
                     if stamp > link.before:
                         del series[link.before]
+                        link.conflicts.discard(link.before)
                 link.before = stamp
             elif stamp > hi:
                 if link.after is not None:
@@ -77,11 +89,15 @@ class Tree(Generic[T]):
                         return
                     if stamp < link.after:
                         del series[link.after]
+                        link.conflicts.discard(link.after)
                 link.after = stamp
         old_pose, _ = series.setdefault(stamp, (tf.pose, index))
         if old_pose != tf.pose:
-            when = "static" if static else f"at {tf.stamp} ns"
-            raise MissingTransform(f"Conflicting poses for {child} ({when})")
+            if static:
+                raise MissingTransform(f"Conflicting poses for {child} (static)")
+            # A closer bracket may still arrive later. Validate conflicts
+            # when a lookup uses the sample, independent of insertion order.
+            link.conflicts.add(stamp)
 
     def seal(self):
         for child, link in self.links.items():
@@ -130,9 +146,9 @@ class Tree(Generic[T]):
             ids.update(link.supports(key, left))
             if not link.static and right > left:
                 ids.update(link.supports(key, right))
-                ids.update(
-                    link.ids[bisect_left(link.stamps, left) : bisect_left(link.stamps, right)]
-                )
+                lo = bisect_left(link.stamps, left)
+                hi = bisect_left(link.stamps, right)
+                ids.update(link.sample(key, i) for i in range(lo, hi))
 
         for key in self.path(source, target):
             include(key, t, end)

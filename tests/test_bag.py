@@ -336,10 +336,11 @@ float32[] intensities
         (1, 0, None),
     ],
 )
-def test_laser_timing(tmp_path, dt, count, ns):
+@pytest.mark.parametrize("segment", ["msg/", ""])
+def test_laser_timing(tmp_path, dt, count, ns, segment):
     path = tmp_path / "scan.mcap"
     with Writer(str(path), chunk_size=512) as w:
-        schema = w.register_msgdef("sensor_msgs/msg/LaserScan", LASER_MSG)
+        schema = w.register_msgdef(f"sensor_msgs/{segment}LaserScan", LASER_MSG)
         w.write_message(
             "/scan",
             schema,
@@ -351,7 +352,7 @@ def test_laser_timing(tmp_path, dt, count, ns):
             },
             log_time=1,
         )
-        link = w.register_msgdef("tf2_msgs/msg/TFMessage", TF_MSG)
+        link = w.register_msgdef(f"tf2_msgs/{segment}TFMessage", TF_MSG)
         for i, stamp in enumerate([100, 200, 500_000, 1_000_000, 2_000_000]):
             w.write_message(
                 "/tf", link, {"transforms": [tf("map", "laser", stamp)]}, log_time=2 + i
@@ -518,3 +519,207 @@ def test_repeated_header_prefers_first_log_then_reader_order(tmp_path):
         assert recording.cut(a, stamp_ns=t, **opts) == cut(source, b, stamp_ns=t, **opts)
         assert a.read_bytes() == b.read_bytes()
         assert payloads(a)[0][1] == expected
+
+
+def test_past_selection_allows_only_tf_after_the_cutoff(bag, tmp_path):
+    options = {
+        "topics": "/image",
+        "target": "world",
+        "keep": "/string",
+        "at_ns": 24,
+        "within_ns": 4,
+        "past": True,
+    }
+    result = cut(bag, tmp_path / "clip", **options)
+    assert result.selection.mode == "past"
+    assert [(m.topic, m.log_ns, m.stamp_ns) for m in result.matches] == [
+        ("/image", 22, 400),
+        ("/string", 24, None),
+    ]
+    assert result.matches[1].frame_id is None
+    assert result.matches[1].tf_until_ns is None
+    assert result.selection.stamp_span_ns is None
+    assert result.selection.log_span_ns == 2
+    assert result.selection.tf_logged_after_query == 0
+    assert {x[0] for x in payloads(tmp_path / "clip")} == {
+        "/image",
+        "/string",
+        "/tf",
+        "/tf_static",
+    }
+    # Both selected observations precede a supporting TF message.
+    options.update(keep="/depth", at_ns=21, within_ns=1, sync_within_ns=10)
+    result = cut(bag, tmp_path / "early", **options)
+    assert all(m.delta_ns <= 0 for m in result.matches)
+    assert result.selection.tf_logged_after_query == 1
+    assert result.selection.stamp_span_ns == 10
+    assert result.selection.query_minus_oldest_stamp_ns == -279
+    assert [x[0] for x in payloads(tmp_path / "early") if x[2] > 21] == ["/tf"]
+    # Adding a shared-clock constraint makes this input impossible.
+    with pytest.raises(ValueError, match="header"):
+        cut(bag, **options, max_stamp_age_ns=10**9)
+
+
+def test_keep_alone_does_not_decode_tf(bag, monkeypatch):
+    from bagframe import Recording
+    from bagframe import bag as impl
+
+    def fail(*args):
+        raise AssertionError("TF read on --keep-only path")
+
+    monkeypatch.setattr(impl, "_index", fail)
+    plain = cut(bag, keep="/string", at_ns=25)
+    assert plain == Recording(bag).cut(keep="/string", at_ns=25)
+    assert plain.target is None and plain.tf_messages == 0
+    assert plain.paths == [] and plain.coverage_end_ns is None
+    assert plain.matches[0].log_ns == 24
+    assert plain.selection.mode == "nearest"
+    assert plain.selection.query_minus_oldest_stamp_ns is None
+
+
+def test_anchored_cuts_preserve_same_time_ordinal_and_skip_anchor_stamp(bag, tmp_path):
+    from bagframe import Recording
+
+    shared = {"anchor": "/image", "keep": "/tf_static", "past": True}
+    with pytest.raises(ValueError, match="distinct"):
+        cut(bag, **shared, frame=1)
+    # Even though the anchor has a header, it does not participate in the span.
+    shared.update(keep="/string", anchor="/string")
+    with pytest.raises(ValueError, match="anchor"):
+        cut(bag, **shared, frame=0)
+    opts = {
+        "anchor": "/string",
+        "topics": "/image",
+        "target": "world",
+        "keep": "/depth",
+        "past": True,
+        "within_ns": 4,
+        "sync_within_ns": 10,
+        "frame": 0,
+    }
+    result = cut(bag, **opts)
+    assert [m.stamp_ns for m in result.matches] == [300, 310, None]
+    assert result.selection.stamp_span_ns == 10
+    assert result.selection.log_span_ns == 1
+    assert result.matches[-1].anchor_frame == 0 and result.matches[-1].log_ns == 24
+    recording = Recording(bag)
+    for frame, first, stamp in [(1, 7, 200), (0, 6, 300), (1, 7, 200)]:
+        out = tmp_path / f"{first}-{len(list(tmp_path.iterdir()))}.mcap"
+        args = {"anchor": "/image", "frame": frame, "keep": "/depth", "within_ns": 1}
+        result = recording.cut(out, **args)
+        assert result == cut(bag, **args)
+        assert [x[1] for x in payloads(out)] == [first, 8]
+        anchor, depth = result.matches
+        assert anchor.stamp_ns == stamp and anchor.anchor_frame == frame
+        assert depth.requested_ns == anchor.log_ns and depth.anchor_frame is None
+    with pytest.raises(ValueError, match="No frame 3"):
+        recording.cut(**(args | {"frame": 3}))
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"keep": "/string", "stamp_ns": 100},
+        {"keep": "/string", "start_ns": 10, "end_ns": 25},
+        {"keep": "/string", "at_ns": 20, "target": "world"},
+        {"keep": "/string", "at_ns": 20, "span_ns": 5},
+        {"keep": "/string", "at_ns": 20, "past": 1},
+        {"keep": "/string", "at_ns": 20, "sync_within_ns": 5},
+        {"keep": "/string", "at_ns": 20, "max_stamp_age_ns": 5},
+        {"keep": "/string", "at_ns": 20, "past": True, "max_stamp_age_ns": 5},
+        {"keep": "/image", "at_ns": 20, "past": True, "sync_within_ns": 5},
+        {"keep": ["/string", "/image"], "at_ns": 24, "past": True, "sync_within_ns": 5},
+        {"keep": "/image", "at_ns": 20, "past": True, "max_stamp_age_ns": -1},
+        {"keep": "/image", "at_ns": 20, "anchor": "/string"},
+        {"keep": "/image", "at_ns": 20, "frame": 0, "anchor": "/string"},
+        {"keep": "/image", "frame": 0, "anchor": "/tf"},
+        {"keep": "/image", "frame": 0, "anchor": "/not-found"},
+        {"keep": "/image", "frame": 0, "anchor": "/string", "end_ns": 21},
+        {"keep": "/image", "at_ns": 20, "topics": "/image", "target": "world"},
+        {"keep_types": "imaginary_msgs/Imaginary", "at_ns": 20},
+    ],
+)
+def test_invalid_snapshots_publish_nothing(bag, tmp_path, selection):
+    destination = tmp_path / "out.mcap"
+    with pytest.raises(ValueError):
+        cut(bag, destination, **selection)
+    assert not destination.exists()
+
+
+def test_stamp_query_skips_zero_startup_in_scan_and_cache(tmp_path):
+    from bagframe import Recording
+
+    source = tmp_path / "startup.mcap"
+    with Writer(str(source)) as w:
+        schema = w.register_msgdef("demo_msgs/msg/Reading", SENSOR_MSG)
+        for i, (stamp, frame) in enumerate([(0, ""), (10, "cam"), (15, "cam")]):
+            w.write_message(
+                "/image", schema, {"header": h(frame, stamp), "value": i}, log_time=10 + i
+            )
+    log = Recording(source)
+    opts = {"topics": "/image", "target": "cam"}
+    for t, d in [(10, 0), (1, 20), (15, 0)]:
+        args = opts | {"stamp_ns": t, "within_ns": d}
+        report = cut(source, **args)
+        assert report == log.cut(**args)
+        assert report.matches[0].stamp_ns == max(10, t)
+    # Explicitly choosing the invalid frame for TF still fails.
+    with pytest.raises(ValueError, match="positive"):
+        log.cut(**opts, frame=0)
+
+
+def timing_recording(file, samples):
+    with Writer(str(file), chunk_size=128) as w:
+        t = w.register_msgdef("tf2_msgs/msg/TFMessage", TF_MSG)
+        s = w.register_msgdef("demo_msgs/msg/Reading", SENSOR_MSG)
+        for i, (stamp, x) in enumerate(samples):
+            sec, ns = divmod(stamp, 10**9)
+            obj = tf("world", "cam", ns, x)
+            obj["header"]["stamp"]["sec"] = sec
+            w.write_message("/tf", t, {"transforms": [obj]}, log_time=20 + i, sequence=i)
+        w.write_message("/image", s, {"header": h("cam", 10), "value": 1}, log_time=100)
+
+
+@pytest.mark.parametrize("stamp", [-10, 0])
+def test_dynamic_tf_epoch_boundary(tmp_path, stamp):
+    from bagframe import MissingTransform, Recording
+
+    source = tmp_path / "epochs.mcap"
+    timing_recording(source, [(stamp, 0), (20, 3)])
+    args = {"topics": "/image", "target": "world", "at_ns": 100, "within_ns": 0}
+    for i, log in enumerate([source, Recording(source)]):
+        dest = tmp_path / f"result{i}.mcap"
+        if stamp < 0:
+            with pytest.raises(MissingTransform, match="Negative dynamic TF"):
+                cut(log, dest, **args)
+            assert not dest.exists()
+        else:
+            assert cut(log, dest, **args).tf_messages == 2
+
+
+@pytest.mark.parametrize(
+    "samples,ok,span",
+    [
+        ([(5, 0), (5, 1), (9, 0), (20, 3)], True, 0),
+        ([(9, 0), (5, 0), (5, 1), (20, 3)], True, 0),
+        ([(20, 3), (20, 4), (11, 2), (5, 0)], True, 0),
+        ([(5, 0), (5, 1), (20, 3)], False, 0),
+        ([(5, 0), (10, 2), (10, 3), (20, 3)], False, 0),
+        ([(5, 0), (15, 1), (15, 2), (20, 3)], False, 10),
+        ([(5, 0), (11, 1), (15, 1), (15, 2), (20, 3)], False, 10),
+    ],
+)
+def test_tf_duplicate_conflicts_are_checked_only_when_used(tmp_path, samples, ok, span):
+    from bagframe import MissingTransform, Recording
+
+    source = tmp_path / "times.mcap"
+    timing_recording(source, samples)
+    opts = {"topics": "/image", "target": "world", "at_ns": 100, "span_ns": span}
+    for i, log in enumerate([source, Recording(source)]):
+        dest = tmp_path / f"case{i}.mcap"
+        if ok:
+            assert cut(log, dest, **opts).tf_messages == 2
+        else:
+            with pytest.raises(MissingTransform, match="Conflicting poses"):
+                cut(log, dest, **opts)
+            assert not dest.exists()

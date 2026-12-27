@@ -1,4 +1,4 @@
-"""Read only the two wire layouts needed here. Never execute a bag's schema."""
+"""Read a few known CDR layouts. Never execute a bag's schema."""
 
 from __future__ import annotations
 
@@ -54,8 +54,13 @@ class _Reader:
         return sec * 1_000_000_000 + ns, self.string()
 
 
+def raw_header(data) -> tuple[int, str]:
+    """Read a declared ROS Header. A JointState can legitimately have no frame ID."""
+    return _Reader(data).header()
+
+
 def header(data) -> tuple[int, str]:
-    stamp, frame = _Reader(data).header()
+    stamp, frame = raw_header(data)
     if stamp <= 0:
         raise ValueError("Need a positive header.stamp. A zero lookup requests the latest TF")
     return stamp, name(frame)
@@ -94,3 +99,78 @@ def laser_span(data) -> int:
         raise ValueError("Invalid LaserScan intensity data")
     num, den = increment.as_integer_ratio()
     return ((count - 1) * num * 1_000_000_000 + den - 1) // den
+
+
+def compressed_image(data) -> tuple[str, bytes] | None:
+    """Return the original JPEG/PNG byte array for the optional offline preview."""
+    r = _Reader(data)
+    r.header()
+    encoding = r.string()
+    if "compressedDepth" in encoding:
+        return None
+    (n,) = r.unpack("I")
+    if not 0 <= len(r.data) - r.pos - n <= 3:
+        raise ValueError("Invalid CompressedImage length")
+    image = bytes(r.data[r.pos : r.pos + n])
+    if image.startswith(b"\xff\xd8\xff"):
+        return "jpg", image
+    if image.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png", image
+    return None
+
+
+def raw_image(data):
+    """Return 8-bit Image fields and padded rows without changing the original bytes."""
+    r = _Reader(data)
+    r.header()
+    height, width = r.unpack("2I")
+    encoding = r.string()
+    r.unpack("B", 1)  # Endianness does not affect single-byte components.
+    step, n = r.unpack("2I")
+    channels = {"mono8": 1, "rgb8": 3, "bgr8": 3, "rgba8": 4, "bgra8": 4}.get(encoding)
+    if not channels:
+        return None
+    if (
+        not height
+        or not width
+        or step < width * channels
+        or n != height * step
+        or not 0 <= len(r.data) - r.pos - n <= 3
+    ):
+        raise ValueError("Invalid Image dimensions or stride")
+    return width, height, step, channels, encoding.startswith("bgr"), r.data[r.pos : r.pos + n]
+
+
+def joint_values(data):
+    """Read named JointState values for display only."""
+    r = _Reader(data)
+    r.header()
+    (count,) = r.unpack("I")
+    if not 0 < count <= 1024:
+        raise ValueError("Expected 1–1024 joint names for preview")
+    names = [r.string() for _ in range(count)]
+    fields = []
+    for _ in range(3):
+        (n,) = r.unpack("I")
+        if n not in (0, count):
+            raise ValueError("Inconsistent JointState length")
+        fields.append(r.unpack(f"{n}d", 8) if n else [None] * count)
+    if len(r.data) - r.pos > 3:
+        raise ValueError("Unexpected trailing JointState fields")
+    return zip(names, *fields)
+
+
+def numeric_values(data, schema):
+    """A few common scalar topics and flat, unlabelled command arrays."""
+    r = _Reader(data)
+    kind = schema.removeprefix("std_msgs/")
+    fmt = {"Float64": "d", "Float32": "f", "Int32": "i"}[kind.removesuffix("MultiArray")]
+    n = 1
+    if kind.endswith("MultiArray"):
+        dimensions, offset, n = r.unpack("3I")
+        if dimensions or offset or not 0 < n <= 1024:
+            raise ValueError("Preview supports only flat arrays of 1–1024 values")
+    values = r.unpack(f"{n}{fmt}", struct.calcsize(fmt))
+    if len(r.data) - r.pos > 3:
+        raise ValueError("Unexpected trailing numeric fields")
+    return values
