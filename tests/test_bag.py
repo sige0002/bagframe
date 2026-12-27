@@ -364,3 +364,157 @@ def test_laser_timing(tmp_path, dt, count, ns):
         r = cut(path, **kwargs)
         assert r.coverage_end_ns == 200 + ns
         assert r.tf_messages == {1: 1, 2: 3, 3: 4}[count]
+
+
+def test_recording_reuses_history_and_matches_single_clips(tmp_path, bag, monkeypatch):
+    from bagframe import Recording
+    from bagframe import bag as impl
+
+    index = impl._index
+    scans = []
+
+    def count(*args):
+        scans.append(args[-1])
+        return index(*args)
+
+    options = [
+        {"frame": 1},
+        {"at_ns": 21, "within_ns": 1},
+        {"stamp_ns": 300, "span_ns": 75},
+        {"start_ns": 20, "end_ns": 23},
+    ]
+    params = {"target": "world", "topics": "/image"}
+    expected = []
+    for i, opt in enumerate(options):
+        path = tmp_path / f"single{i}.mcap"
+        expected.append((cut(bag, path, **params, **opt), path.read_bytes()))
+    monkeypatch.setattr(impl, "_index", count)
+    recording = Recording(bag)
+    for i, opt in enumerate(options):
+        path = tmp_path / f"cached{i}.mcap"
+        report = recording.cut(path, **params, **opt)
+        assert (report, path.read_bytes()) == expected[i]
+    assert scans == [None]
+    with pytest.raises(ValueError, match="TF topics"):
+        cut(recording, **params, frame=0, static="/other")
+
+
+def test_recording_rejects_changed_source(tmp_path, bag):
+    from bagframe import Recording
+
+    recording = Recording(bag)
+    # A replacement at the same path with the same byte length must fail too.
+    before = bag.read_bytes()
+    bag.rename(tmp_path / "original.mcap")
+    bag.write_bytes(before)
+    dst = tmp_path / "result.mcap"
+    with pytest.raises(ValueError, match="changed"):
+        recording.cut(dst, topics="/image", target="world", frame=1)
+    assert not dst.exists()
+
+
+@pytest.mark.parametrize(
+    "flag,first,second,expected",
+    [
+        ("--at", "0.000000021", "0.000000019", [22, 20]),
+        ("--at-ns", "22", "20", [22, 20]),
+        ("--stamp-ns", "200", "400", [20, 22]),
+    ],
+)
+def test_batch_cli(tmp_path, bag, capsys, flag, first, second, expected):
+    folder = tmp_path / "clips"
+    args = [
+        str(bag),
+        "-t",
+        "/image",
+        "--target",
+        "world",
+        flag,
+        first,
+        flag,
+        second,
+        flag,
+        second,
+        "--within",
+        "0",
+        "--json",
+    ]
+    assert main(args) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert main(args + ["--out-dir", str(folder)]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc == dry == json.loads((folder / "manifest.json").read_text())
+    assert [c["file"] for c in doc["clips"]] == ["0001.mcap", "0002.mcap", "0003.mcap"]
+    for clip, stamp in zip(doc["clips"], expected + [expected[-1]], strict=True):
+        rows = [x for x in payloads(folder / clip["file"]) if x[0] == "/image"]
+        assert len(rows) == 1 and rows[0][2] == stamp
+        assert clip["report"]["matches"][0]["delta_ns"] == 0
+    assert main(args + ["--out-dir", str(folder)]) == 1
+    assert json.loads((folder / "manifest.json").read_text()) == doc
+
+
+def test_invalid_batch_does_not_publish_prefix(tmp_path, bag):
+    out = tmp_path / "clips"
+    args = [str(bag), "-t", "/image", "--target", "world", "--at-ns", "20", "--within", "0"]
+    assert main(args + ["--at-ns", "21", "--out-dir", str(out)]) == 1
+    assert main([args[0], str(out), *args[1:], "--at-ns", "22"]) == 1
+    assert not out.exists()
+    assert not list(tmp_path.glob(".bagframe-*"))
+
+
+def test_header_index_matches_out_of_order_stamps(bag, monkeypatch):
+    from bagframe import Recording
+    from bagframe import bag as impl
+
+    actual_reader = impl.make_reader
+    passes = []
+
+    def instrument(*args, **kwargs):
+        reader = actual_reader(*args, **kwargs)
+        original = reader.iter_messages
+
+        def observe(**opts):
+            if "starting_at" not in opts:
+                passes.append(opts["topics"])
+            return original(**opts)
+
+        reader.iter_messages = observe
+        return reader
+
+    opt = {"topics": ["/image", "/depth"], "target": "world"}
+    stamps = [300, 250, 199, 400, 410, 201, 310]
+    expected = [cut(bag, stamp_ns=t, **opt) for t in stamps]
+    monkeypatch.setattr(impl, "make_reader", instrument)
+    recording = Recording(bag)
+    assert (
+        recording.cut(topics="/image", target="world", stamp_ns=250).matches[0].stamp_ns == 200
+    )
+    assert [recording.cut(stamp_ns=t, **opt) for t in stamps] == expected
+    with pytest.raises(ValueError, match="No observation"):
+        recording.cut(stamp_ns=250, within_ns=49, **opt)
+    assert passes == [["/tf", "/tf_static"], ["/image"], ["/depth"]]
+
+
+def test_repeated_header_prefers_first_log_then_reader_order(tmp_path):
+    from bagframe import Recording
+
+    source = tmp_path / "ties.mcap"
+    with Writer(str(source), chunk_size=128) as writer:
+        sensor = writer.register_msgdef("demo_msgs/msg/Reading", SENSOR_MSG)
+        for n, (stamp, log) in enumerate([(30, 90), (10, 80), (30, 70), (30, 70), (40, 70)]):
+            writer.write_message(
+                "/sensor",
+                sensor,
+                {"header": h("base", stamp), "value": n},
+                log_time=log,
+                publish_time=log,
+                sequence=n,
+            )
+    recording = Recording(source)
+    opts = {"target": "base", "topics": "/sensor"}
+    for t, expected in [(30, 2), (20, 1), (39, 4), (35, 2)]:
+        a = tmp_path / f"a{t}.mcap"
+        b = tmp_path / f"b{t}.mcap"
+        assert recording.cut(a, stamp_ns=t, **opts) == cut(source, b, stamp_ns=t, **opts)
+        assert a.read_bytes() == b.read_bytes()
+        assert payloads(a)[0][1] == expected

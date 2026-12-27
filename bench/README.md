@@ -75,3 +75,39 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
   ros:jazzy-ros-base@sha256:87607f86c5b50042f4f0c966554e0e0b8ebf31b95834b7fd37855a81995be363 \
   python3 /bench/rays.py verify /lap.mcap /clips
 ```
+
+## Repeated queries
+
+We selected 100 playhead times spaced 0.5 s apart from 0.5 to 50 s on the same 23.2 MB RoboRacer drive. Each cut gets one nearest scan, with an inclusive 50 ms **selection** tolerance. That tolerance is separate from the padding used by the control.
+
+| Method | Time, median | Peak RSS, median | TF messages | MCAP bytes | Matching ray poses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 calls to cut, one Python process | 3.785 s | 25.9 MiB | 396 | 1,171,121 | 108,100 / 108,100 |
+| CLI batch with manifest, one TF index | 0.276 s | 28.2 MiB | 396 | 1,171,121 | 108,100 / 108,100 |
+| In-memory control with all static TF and ±50 ms dynamic TF | 0.110 s | 37.1 MiB | 599 | 1,183,483 | 108,100 / 108,100 |
+
+[Raw measurements](many.csv) include one fresh process per method per round, startup, reading, indexing and writing the outputs. Three measured rounds used rotating order after an unmeasured warm-up per method, on Linux arm64, Python 3.12, CPUs 12–19, warm caches. Peak memory uses Linux VmHWM. MCAP bytes exclude the batch JSON manifest. The [control script](many.py) keeps **every** scan and TF record in memory and uses binary search. It neither validates the TF tree nor checks coverage. It was the fastest method on this small input. This is a local script comparison, not a speed measurement of the Foxglove CLI.
+
+For every round we checked the selected observations and TF records outside the timer. All single and batch MCAP outputs were byte-identical. ROS 2 Jazzy's native tf2 verified every ray pose on the first measured batch and the padded control. The single-method count follows from byte equality. These are correlated queries on one drive. The speed ratio to the single-call path depends on both the number of cuts and the amount of TF to scan. The batch holds more history and can reject conflicting records that a single small window would discard.
+
+For an independent [header-time test](stamps.py) we picked the center message of each of 100 equal-count groups on RoboRacer and 20 on the Plant IMU. Each query required an exact sensor stamp. We timed the Python calls, including construction of a new Recording for each shared-index trial, file output and sensor indexing. Imports and selection of the query list were excluded. Reports and output bytes matched in all trials. After a warm-up pair, the [three alternating rounds](stamps.csv) gave the following medians.
+
+| Input | Queries | One-shot calls | Shared index |
+| --- | ---: | ---: | ---: |
+| RoboRacer laser, full scan interval | 100 | 7.254 s | 0.227 s |
+| ETH3D Plant IMU, header instant | 20 | 0.295 s | 0.082 s |
+
+Use a new output directory, the same Linux setup as above and available CPU IDs.
+
+```sh
+export PYTHONPATH="$PWD/src"
+taskset -c 12-19 "$bench_dir/venv/bin/python" bench/many.py "$bench_dir/inputs/roboracer.mcap" "$bench_dir/many"
+taskset -c 12-19 "$bench_dir/venv/bin/python" bench/stamps.py roboracer "$bench_dir/inputs/roboracer.mcap"
+taskset -c 12-19 "$bench_dir/venv/bin/python" bench/stamps.py plant "$bench_dir/inputs/plant.mcap"
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$bench_dir/inputs/roboracer.mcap,target=/lap.mcap,readonly" \
+  --mount "type=bind,source=$bench_dir/many,target=/clips,readonly" \
+  --mount "type=bind,source=$PWD/bench,target=/bench,readonly" \
+  ros:jazzy-ros-base@sha256:87607f86c5b50042f4f0c966554e0e0b8ebf31b95834b7fd37855a81995be363 \
+  python3 /bench/rays.py many /lap.mcap /clips
+```

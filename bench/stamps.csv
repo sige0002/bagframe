@@ -1,0 +1,13 @@
+sample,queries,round,method,seconds,identical_files
+roboracer,100,1,single,7.242253,100
+roboracer,100,1,cached,0.228811,100
+roboracer,100,2,cached,0.225763,100
+roboracer,100,2,single,7.253685,100
+roboracer,100,3,single,7.263685,100
+roboracer,100,3,cached,0.227405,100
+plant,20,1,single,0.296871,20
+plant,20,1,cached,0.076121,20
+plant,20,2,cached,0.081554,20
+plant,20,2,single,0.294749,20
+plant,20,3,single,0.293259,20
+plant,20,3,cached,0.081513,20

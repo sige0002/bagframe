@@ -44,7 +44,7 @@ def prepare(source, clips):
         print(method, n, "TF messages", sum(f.stat().st_size for f in files), "bytes")
 
 
-def verify(source, clips):
+def verify(source, clips, many=False):
     import rosbag2_py
     from oracle import load, pose, same_pose
     from rclpy.serialization import deserialize_message
@@ -65,14 +65,25 @@ def verify(source, clips):
 
     original, _ = load(source)
     total = 0
-    counts = {"header": 0, "pad25": 0, "pad50": 0, "span": 0}
-    files = sorted(clips.glob("*-span.mcap"))
-    if len(files) != 22:
-        raise ValueError("Expected 22 cuts")
+    if many:
+        counts = {"pad50": 0, "batch": 0}
+        files = sorted((clips / "1-batch").glob("*.mcap"))
+        required = "batch"
+    else:
+        counts = {"header": 0, "pad25": 0, "pad50": 0, "span": 0}
+        files = sorted(clips.glob("*-span.mcap"))
+        required = "span"
+    if len(files) != (100 if many else 22):
+        raise ValueError("Incomplete set of benchmark clips")
     for path in files:
-        buffers = {
-            k: load(path.with_name(path.name.replace("-span", "-" + k)))[0] for k in counts
-        }
+        buffers = {}
+        for k in counts:
+            other = (
+                clips / f"1-{k}" / path.name
+                if many
+                else path.with_name(path.name.replace("-span", "-" + k))
+            )
+            buffers[k] = load(other)[0]
         msg = scan(path)
         t = Time.from_msg(msg.header.stamp).nanoseconds
         for j in range(len(msg.ranges)):
@@ -85,14 +96,17 @@ def verify(source, clips):
             for name, buf in buffers.items():
                 counts[name] += int(same_pose(ref, pose(buf, *args)))
     print(f"{len(files)} scans, {total} ray timestamps, matching poses {counts}")
-    if not total or counts["span"] != total:
+    if not total or counts[required] != total:
         raise ValueError("Full-scan dependency mismatch")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["prepare", "verify"])
+    parser.add_argument("mode", choices=["prepare", "verify", "many"])
     parser.add_argument("source", type=Path)
     parser.add_argument("clips", type=Path)
     args = parser.parse_args()
-    (prepare if args.mode == "prepare" else verify)(args.source, args.clips)
+    if args.mode == "prepare":
+        prepare(args.source, args.clips)
+    else:
+        verify(args.source, args.clips, args.mode == "many")

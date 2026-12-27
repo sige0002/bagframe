@@ -131,7 +131,7 @@ def _write(stream, meta, records):
 
 def _version(file):
     s = os.fstat(file.fileno())
-    return s.st_size, s.st_mtime_ns, s.st_ctime_ns
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
 def _publish(path, reader_file, version, meta, records):
@@ -174,6 +174,33 @@ def describe(source, *, dynamic="/tf", static="/tf_static"):
                 for k, v in sorted(tree.links.items())
             },
         }
+
+
+class Recording:
+    """Reuse a full TF history for repeated queries on one closed, local file.
+
+    The index retains whole TF messages, but no sensor payloads or open file.
+    Use the standalone cut() for one-off queries or limited memory.
+    """
+
+    def __init__(self, source, *, dynamic="/tf", static="/tf_static"):
+        self._source = Path(source).absolute()
+        self._topics = dynamic, static
+        self._headers = {}
+        with self._source.open("rb") as f:
+            self._version = _version(f)
+            reader = make_reader(f, validate_crcs=True)
+            self._tree = _index(reader, _metadata(reader), dynamic, static, None)
+            self._check(f)
+
+    def _check(self, f):
+        if self._version != _version(f):
+            raise ValueError("Source changed since indexing. Rebuild the Recording")
+
+    def cut(self, output=None, **selection) -> Report:
+        """Use the same selection arguments as cut(), with TF topics set at construction."""
+        dynamic, static = self._topics
+        return cut(self, output, dynamic=dynamic, static=static, **selection)
 
 
 def cut(
@@ -219,8 +246,13 @@ def cut(
     path = Path(output) if output is not None else None
     if path is not None and os.path.lexists(path):
         raise FileExistsError(f"Refusing to replace {path}")
-    with open(source, "rb") as f:
+    cached = source if isinstance(source, Recording) else None
+    if cached and cached._topics != (dynamic, static):
+        raise ValueError("TF topics differ from the Recording")
+    with open(cached._source if cached else source, "rb") as f:
         version = _version(f)
+        if cached:
+            cached._check(f)
         reader = make_reader(f, validate_crcs=True)
         meta = _metadata(reader)
         unknown = set(topics) - {c.topic for c in meta.channels.values()}
@@ -265,6 +297,7 @@ def cut(
                 50_000_000 if within_ns is None else within_ns,
                 clock,
                 _row,
+                cached._headers if cached else None,
             )
             start_ns, end_ns = selected[0].log, selected[-1].log + 1
         elif frame is not None:
@@ -330,7 +363,7 @@ def cut(
         if empty := set(topics) - set(counts):
             raise ValueError(f"No observations in this window for {sorted(empty)}")
         bounds = min(queries)[0], max(q[3] for q in queries)
-        tree = _index(reader, meta, dynamic, static, bounds)
+        tree = cached._tree if cached else _index(reader, meta, dynamic, static, bounds)
         for stamp, sensor, topic, until in queries:
             try:
                 ids = tree.required(sensor, target, stamp, until)
@@ -357,6 +390,8 @@ def cut(
         if path is not None:
             records = heapq.merge(tf, observations(), key=lambda r: r.log)
             _publish(path, f, version, meta, records)
+        elif _version(f) != version:
+            raise ValueError("Source changed while reading")
         return Report(
             start_ns,
             end_ns,

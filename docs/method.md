@@ -24,3 +24,11 @@ One complete TF scan is necessary for this implementation. A static transform mi
 - [rosbag2 #2333](https://github.com/ros2/rosbag2/issues/2333) discusses the cost of recovering prior state during seeks. [Recording-time repetition](https://github.com/ros2/rosbag2#repeating-transient-local-messages-on-split-and-snapshot) is useful when you control collection.
 
 Only the offline reproduction test quantifies this project's behavior. These references do not establish how often users encounter a broken lookup.
+
+## Repeated queries
+
+For a batch or a Python `Recording`, the tool retains one index of all TF envelopes that support the frame tree, independent of the selected range. This requires memory proportional to the whole TF history and rejects conflicting duplicate transforms even outside the requested windows. The ordinary one-shot path can discard more distant samples while reading.
+
+Log-time selections use the MCAP chunk index. Header-time selections can be out of order. The first such query on a topic records the earliest log time at each distinct header timestamp, then sorts by header time. Only the neighboring timestamps around the requested value are candidates. The reader retrieves their chosen log records in order, resolving ties exactly as in a full search. The index stores timestamps and log times only. It can still be large. It lives in memory for the lifetime of one `Recording`.
+
+Use immutable, closed files. File identity, size and change timestamps are checked on reuse to catch common cases of stale data. This is not a content hash. A CLI batch stages all queries beside the requested directory before creating it. It links the manifest last. A storage or OS failure during linking can leave an incomplete output directory without that manifest.

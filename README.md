@@ -58,6 +58,32 @@ print(case.matches[0].delta_ns, case.matches[0].tf_until_ns)
 
 In [22 RoboRacer scans](bench/#laser-ray-queries), native ROS 2 matched the source pose at **23,782 / 23,782** ray times with `--laser-span`, compared with 12,198 using header-only TF. All static transforms plus ±50 ms of dynamic TF also matched every pose, using 132 TF messages versus 87. The difference in total bytes was about 1%.
 
+## Extract several moments at once
+
+Copy the times you marked while reviewing a recording. Put each moment in its own file, with the TF it needs.
+
+```sh
+bagframe lap.mcap -t /scan --target odom --laser-span \
+  --at 0:01.969 --at 10.81 --at 20500ms --out-dir moments
+```
+
+This writes `moments/0001.mcap`, `0002.mcap`, `0003.mcap` and `manifest.json`. The manifest pairs each request with the signed timing error, both timestamps and the path through the TF tree. Request order and duplicates are preserved. Repeat one selector type per batch (`--at`, `--at-ns` or `--stamp-ns`). Omit the output directory and use `--json` to inspect the plan. The directory must be new. If any query lacks a match or TF context, the directory is never published.
+
+```python
+from bagframe import Recording
+
+log = Recording("lap.mcap")
+for i, t in enumerate([1_969_000_000, 10_810_000_000, 20_500_000_000]):
+    event = log.cut(
+        f"sample-{i}.mcap", topics="/scan", target="odom", at_offset_ns=t, laser_span=True
+    )
+    print(event.matches[0].delta_ns)
+```
+
+`Recording` indexes the full TF history once. Absolute sensor-time searches also build a timestamp index per requested topic on first use. No sensor payloads are held between calls. Use ordinary `cut` for a single query or when TF history is too large for memory. Inputs must be closed and unchanged.
+
+On [100 cuts from the drive above](bench/#repeated-queries), writing individual files took **3.785 s** with separate Python calls and **0.276 s** with the batch CLI. Every output MCAP was byte-identical. A custom script that kept all scan payloads in memory and assumed ±50 ms of dynamic TF was enough took **0.110 s** and matched every pose too. The batch approach determines context from the data and used less peak memory than this control on this recording.
+
 ## Use your own bag
 
 ```sh
