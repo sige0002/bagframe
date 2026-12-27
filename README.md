@@ -21,6 +21,43 @@ bagframe lap.mcap scan.mcap -t /scan --frame 430 --target odom
 
 This [RoboRacer recording](https://github.com/TUM-AVS/RoboRacer-Dynamics) yields one laser scan and three TF messages. Two were logged before the observation and one after. Load the **whole** small file into an offline TF buffer. A [native ROS reader](bench/oracle.py) shows the exact steps.
 
+## Cut at a playhead time
+
+You spotted a problem at 1.969 seconds in the recording. Collect one scan near that instant and retain enough transforms for **every ray**.
+
+```sh
+bagframe lap.mcap rays.mcap -t /scan --at 0:01.969 --within 2ms --target odom --laser-span
+```
+
+Here the nearest scan is **52,424 ns later** than requested. Its next scan arrives before one required TF message. A single longer log window would include that next observation too.
+
+| Time you know | Selector |
+| --- | --- |
+| Elapsed time from the first log record across all topics | `--at 1.969`, `--at 1969ms` or `--at 0:01.969` |
+| Absolute MCAP log time | `--at-ns 1747387105901847927 --within 0` |
+| ROS sensor header time | `--stamp-ns 1747387105903702745 --within 0` |
+| A full interval of logged messages | `--start 1.90 --duration 0.10` |
+
+Nearest queries pick one observation per requested topic. The inclusive limit defaults to **50 ms per topic**. Set `--within 0` for an exact match. Ties prefer the earlier time, then the earlier log record and reader order. If any topic misses the limit or lacks TF, no file is written. Different topics may select different instants. Use `--json` to inspect signed differences, both clocks and the end of TF coverage in integer nanoseconds. Header searches scan the selected topics in full.
+
+For a known exposure or acquisition duration, add `--span 15ms` to retain all TF samples needed through that interval after each header. For a standard LaserScan, `--laser-span` uses the number of ranges and the message's time increment. A multi-ray scan without timing is rejected. Other selected sensor types keep header-only coverage.
+
+```python
+from bagframe import cut
+
+case = cut(
+    "lap.mcap",
+    topics="/scan",
+    target="odom",
+    at_offset_ns=1_969_000_000,
+    within_ns=2_000_000,
+    laser_span=True,
+)
+print(case.matches[0].delta_ns, case.matches[0].tf_until_ns)
+```
+
+In [22 RoboRacer scans](bench/#laser-ray-queries), native ROS 2 matched the source pose at **23,782 / 23,782** ray times with `--laser-span`, compared with 12,198 using header-only TF. All static transforms plus ±50 ms of dynamic TF also matched every pose, using 132 TF messages versus 87. The difference in total bytes was about 1%.
+
 ## Use your own bag
 
 ```sh
@@ -59,7 +96,7 @@ All-static padding also works here. Bagframe picked the context automatically an
 
 The output contains the selected sensor messages and whole supporting TF envelopes, with their original payloads, log and publish times, sequence numbers, schemas and channel metadata. A single TF message may contain unrelated transforms. Check the contents before sharing. File-level metadata, attachments, robot descriptions and unselected topics are omitted.
 
-This is for offline lookups with sufficient buffer history. A supporting message can arrive after the sensor or minutes earlier. A live subscriber or real-time player can therefore observe a different sequence. The tool does not repair missing data, regenerate QoS configuration or resolve per-point LiDAR times. See [supported inputs and failure cases](docs/method.md).
+This is for offline lookups with sufficient buffer history. A supporting message can arrive after the sensor or minutes earlier. A live subscriber or real-time player can therefore observe a different sequence. The tool does not repair missing data, regenerate QoS configuration or deskew a point cloud. See [supported inputs and failure cases](docs/method.md).
 
 ## Develop
 

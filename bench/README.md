@@ -52,3 +52,26 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
     python3 /oracle.py /inputs /cuts > "$bench_dir/results.csv"
 diff -u bench/results.csv "$bench_dir/results.csv"
 ```
+
+## Laser ray queries
+
+The [LaserScan definition](https://github.com/ros2/common_interfaces/blob/rolling/sensor_msgs/msg/LaserScan.msg) timestamps the first ray. We tested scans 77, 430 and every hundredth scan from 100 to 2000 (zero-based) from the RoboRacer file above. For each ray, ROS 2 Jazzy deserialized the original time increment from the clip and looked up the pose from laser to odom at the header time plus the rounded ray offset. The same native BufferCore and pose comparator scored the complete source and each clip.
+
+| One scan per file | Matching ray poses / 23,782 | TF messages | Total bytes |
+| --- | ---: | ---: | ---: |
+| Header only | 12,198 | 66 | 256,088 |
+| All static + ±25 ms dynamic TF | 14,084 | 77 | 256,788 |
+| All static + ±50 ms dynamic TF | 23,782 | 132 | 260,102 |
+| `--laser-span` | 23,782 | 87 | 257,467 |
+
+The two padded controls use log time around the selected observation. Ray queries within one scan are correlated. This tests dependency retention on one drive, with no estimate of downstream deskew accuracy. To repeat, reuse the environment and inputs above.
+
+```sh
+PYTHONPATH="$PWD/src" "$bench_dir/venv/bin/python" bench/rays.py prepare "$bench_dir/inputs/roboracer.mcap" "$bench_dir/rays"
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,source=$bench_dir/inputs/roboracer.mcap,target=/lap.mcap,readonly" \
+  --mount "type=bind,source=$bench_dir/rays,target=/clips,readonly" \
+  --mount "type=bind,source=$PWD/bench,target=/bench,readonly" \
+  ros:jazzy-ros-base@sha256:87607f86c5b50042f4f0c966554e0e0b8ebf31b95834b7fd37855a81995be363 \
+  python3 /bench/rays.py verify /lap.mcap /clips
+```

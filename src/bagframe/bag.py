@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
@@ -15,9 +15,11 @@ from mcap.reader import make_reader
 from mcap.writer import Writer
 
 from . import cdr
+from .seek import Match, nearest
 from .tree import MissingTransform, Tree
 
 TF = "tf2_msgs/msg/TFMessage"
+LASER = "sensor_msgs/msg/LaserScan"
 
 
 class Row(NamedTuple):
@@ -53,6 +55,8 @@ class Report:
     needs_context: int
     first_log_ns: int
     last_log_ns: int
+    matches: list[Match] = field(default_factory=list)
+    coverage_end_ns: int | None = None
 
 
 def _metadata(reader):
@@ -183,10 +187,22 @@ def cut(
     frame=None,
     offset_ns=None,
     duration_ns=None,
+    at_ns=None,
+    at_offset_ns=None,
+    stamp_ns=None,
+    within_ns=None,
+    span_ns=None,
+    laser_span=False,
     dynamic="/tf",
     static="/tf_static",
 ) -> Report:
     """Cut [start_ns, end_ns) in log time or select one zero-based message.
+
+    Use at_offset_ns (relative to first log time), at_ns (absolute log),
+    or stamp_ns (absolute sensor time) for one nearest message per topic.
+    within_ns is an inclusive tolerance, default 50 ms. The earlier time wins.
+    span_ns extends TF coverage after each header. laser_span derives it from
+    the number of rays and time_increment of each LaserScan.
 
     The sensor header selects TF samples. All time arguments are integer
     nanoseconds. Omitting output performs the exact same dependency analysis.
@@ -214,7 +230,44 @@ def cut(
             if ch.topic in topics:
                 _sensor(meta, ch)
         selected = None
-        if frame is not None:
+        matches = []
+        clock = "header" if stamp_ns is not None else "log"
+        requested = None
+        seeks = [v for v in (at_ns, at_offset_ns, stamp_ns) if v is not None]
+        if span_ns is not None:
+            _ns(span_ns, "TF span")
+        if type(laser_span) is not bool or (laser_span and span_ns is not None):
+            raise ValueError("Choose either a fixed TF span or LaserScan timing")
+        if laser_span and not any(
+            ch.topic in topics and _wire(meta, ch).name == LASER
+            for ch in meta.channels.values()
+        ):
+            raise ValueError("--laser-span needs a sensor_msgs/msg/LaserScan topic")
+        if within_ns is not None:
+            _ns(within_ns, "tolerance")
+            if not seeks:
+                raise ValueError("--within requires an at or stamp query")
+        if seeks:
+            if len(seeks) != 1 or any(
+                x is not None for x in (frame, start_ns, end_ns, offset_ns, duration_ns)
+            ):
+                raise ValueError("Choose a single nearest time, frame index or time window")
+            _ns(seeks[0], "query time")
+            requested = seeks[0]
+            if at_offset_ns is not None:
+                requested += meta.statistics.message_start_time
+            if requested >= 1 << 64 or (clock == "header" and not requested):
+                raise ValueError("Query time outside the supported clock range")
+            selected = nearest(
+                reader,
+                topics,
+                requested,
+                50_000_000 if within_ns is None else within_ns,
+                clock,
+                _row,
+            )
+            start_ns, end_ns = selected[0].log, selected[-1].log + 1
+        elif frame is not None:
             _ns(frame, "frame index")
             if len(topics) != 1 or any(
                 x is not None for x in (start_ns, end_ns, offset_ns, duration_ns)
@@ -222,11 +275,11 @@ def cut(
                 raise ValueError("A frame index needs exactly one topic and no time window")
             for i, (_, _, msg) in enumerate(reader.iter_messages(topics=topics)):
                 if i == frame:
-                    selected = _row(msg)
+                    selected = [_row(msg)]
                     break
             if selected is None:
                 raise ValueError(f"No frame {frame} on {topics[0]}")
-            start_ns, end_ns = selected.log, selected.log + 1
+            start_ns, end_ns = selected[0].log, selected[0].log + 1
         else:
             if offset_ns is not None:
                 if start_ns is not None:
@@ -247,7 +300,7 @@ def cut(
 
         def observations():
             if selected is not None:
-                yield selected
+                yield from selected
                 return
             for _, _, msg in reader.iter_messages(
                 topics=topics, starting_at=start_ns, ending_before=end_ns
@@ -265,14 +318,22 @@ def cut(
             stamp, sensor = cdr.header(row.data)
             counts[topic] += 1
             first, last = min(first, row.log), max(last, row.log)
-            queries.append((stamp, sensor, topic))
+            duration = span_ns or 0
+            if laser_span and _wire(meta, meta.channels[row.channel]).name == LASER:
+                duration = cdr.laser_span(row.data)
+            until = stamp + duration
+            _ns(until, "end of TF interval")
+            if requested is not None:
+                delta = (stamp if clock == "header" else row.log) - requested
+                matches.append(Match(topic, clock, requested, row.log, stamp, delta, until))
+            queries.append((stamp, sensor, topic, until))
         if empty := set(topics) - set(counts):
             raise ValueError(f"No observations in this window for {sorted(empty)}")
-        bounds = min(queries)[0], max(queries)[0]
+        bounds = min(queries)[0], max(q[3] for q in queries)
         tree = _index(reader, meta, dynamic, static, bounds)
-        for stamp, sensor, topic in queries:
+        for stamp, sensor, topic, until in queries:
             try:
-                ids = tree.required(sensor, target, stamp)
+                ids = tree.required(sensor, target, stamp, until)
             except MissingTransform as e:
                 raise MissingTransform(f"{topic}, {sensor} at {stamp} ns: {e}") from e
             needed.update(ids)
@@ -308,4 +369,6 @@ def cut(
             context,
             first,
             last,
+            matches,
+            bounds[1],
         )

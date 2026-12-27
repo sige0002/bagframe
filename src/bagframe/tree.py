@@ -118,13 +118,31 @@ class Tree(Generic[T]):
             self.paths[key] = tuple(left + right[::-1])
         return self.paths[key]
 
-    def required(self, source: str, target: str, t: int) -> set[T]:
-        ids = {
-            idx for key in self.path(source, target) for idx in self.links[key].supports(key, t)
-        }
+    def required(self, source: str, target: str, t: int, until: int | None = None) -> set[T]:
+        """Retain all supporting samples throughout a closed interval."""
+        end = t if until is None else until
+        if end < t:
+            raise ValueError("TF interval runs backwards")
+        ids: set[T] = set()
+
+        def include(key, left, right):
+            link = self.links[key]
+            ids.update(link.supports(key, left))
+            if not link.static and right > left:
+                ids.update(link.supports(key, right))
+                ids.update(
+                    link.ids[bisect_left(link.stamps, left) : bisect_left(link.stamps, right)]
+                )
+
+        for key in self.path(source, target):
+            include(key, t, end)
         for key in self.shared[source, target]:
-            try:
-                ids.update(self.links[key].supports(key, t))
-            except MissingTransform:
-                break
+            # The common-ancestor chain can extend beyond the required
+            # path over only part of the interval.
+            link = self.links[key]
+            if not link.static:
+                t, end = max(t, link.stamps[0]), min(end, link.stamps[-1])
+                if t > end:
+                    break
+            include(key, t, end)
         return ids

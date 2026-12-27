@@ -76,3 +76,17 @@ def test_window_retains_nearest_brackets_in_unsorted_logs():
     assert t.links["b"].stamps == [9, 15, 21]
     assert t.required("b", "a", 10) == {8, 7}
     assert t.required("b", "a", 20) == {7, 10}
+
+
+def test_interval_keeps_interior_and_partial_shared_chain():
+    t = Tree()
+    for i, tick in enumerate([10, 15, 20, 30, 50]):
+        t.add(link(stamp=tick), False, i)
+    t.add(link("b", "c"), True, 5)
+    t.add(link("b", "d"), True, 6)
+    t.seal()
+    assert t.required("a", "b", 11, 42) == set(range(5))
+    assert t.required("c", "d", 1, 60) == set(range(7))
+    assert t.required("c", "d", 11, 19) == {0, 1, 2, 5, 6}
+    with pytest.raises(ValueError, match="backwards"):
+        t.required("a", "b", 50, 10)

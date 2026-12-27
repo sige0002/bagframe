@@ -77,3 +77,20 @@ def transforms(data):
         yield Transform(stamp, parent, child, pose)
     if len(r.data) - r.pos > 3:
         raise ValueError("Unexpected trailing TFMessage fields")
+
+
+def laser_span(data) -> int:
+    """Time through the last LaserScan ray, rounded up to a nanosecond."""
+    r = _Reader(data)
+    r.header()
+    _, _, _, increment, _, _, _, count = r.unpack("7fI")
+    if not count or not math.isfinite(increment) or increment < 0:
+        raise ValueError("Invalid LaserScan range count or time_increment")
+    if count > 1 and not increment:
+        raise ValueError("LaserScan has no timing for individual rays")
+    r.pos += count * 4
+    (intensities,) = r.unpack("I")
+    if not 0 <= len(r.data) - r.pos - intensities * 4 <= 3:
+        raise ValueError("Invalid LaserScan intensity data")
+    num, den = increment.as_integer_ratio()
+    return ((count - 1) * num * 1_000_000_000 + den - 1) // den

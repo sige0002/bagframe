@@ -220,3 +220,147 @@ def test_bounded_fields_are_not_constants(prefix, tmp_path):
         w.finish()
     with pytest.raises(ValueError, match="leading std_msgs"):
         cut(source, topics="/sensor", target="x", frame=0)
+
+
+def test_nearest_per_topic_and_duplicate_tie(bag, tmp_path):
+    out = tmp_path / "near.mcap"
+    r = cut(bag, out, topics=["/depth", "/image"], target="world", at_offset_ns=20, within_ns=1)
+    assert r.sensors == {"/image": 1, "/depth": 1}
+    assert [(m.topic, m.log_ns, m.stamp_ns, m.delta_ns) for m in r.matches] == [
+        ("/image", 20, 300, -1),
+        ("/depth", 21, 310, 0),
+    ]
+    assert [p for p in payloads(out) if p[0] in r.sensors] == [
+        p for p in payloads(bag) if p[1] in (6, 8)
+    ]
+    assert r.start_ns == 20 and r.end_ns == 22
+    assert (
+        cut(bag, topics="/image", target="world", at_ns=22, within_ns=0).matches[0].stamp_ns
+        == 400
+    )
+
+
+def test_stamp_nearest_and_tf_span(bag, tmp_path):
+    # The second image in log order has the earliest stamp.
+    r = cut(bag, topics="/image", target="world", stamp_ns=250, within_ns=50)
+    assert (r.matches[0].stamp_ns, r.matches[0].delta_ns) == (200, -50)
+    assert r.tf_messages == 2
+    r = cut(bag, topics="/image", target="world", stamp_ns=200, within_ns=0, span_ns=200)
+    assert r.coverage_end_ns == r.matches[0].tf_until_ns == 400
+    assert r.tf_messages == 4
+    with pytest.raises(ValueError, match="later"):
+        cut(bag, topics="/image", target="world", stamp_ns=200, span_ns=201)
+    out = tmp_path / "missing.mcap"
+    with pytest.raises(ValueError, match="/depth"):
+        cut(bag, out, topics=["/image", "/depth"], target="world", stamp_ns=300, within_ns=9)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"within_ns": 1},
+        {"at_ns": 20, "stamp_ns": 300},
+        {"at_offset_ns": 0, "duration_ns": 1},
+        {"frame": 0, "at_ns": 20},
+        {"at_ns": 1 << 64},
+        {"stamp_ns": 0},
+        {"at_ns": True},
+        {"frame": 0, "span_ns": -1},
+        {"frame": 0, "laser_span": True},
+        {"at_ns": 20, "within_ns": -1},
+        {"at_ns": 21, "within_ns": 0},
+    ],
+)
+def test_invalid_seek(bag, options):
+    with pytest.raises(ValueError):
+        cut(bag, topics="/image", target="world", **options)
+
+
+def test_playhead_cli(bag, capsys):
+    import argparse
+
+    from bagframe.cli import timecode
+
+    assert timecode("1:20:02.123456789") == 4802123456789
+    assert timecode("3:12.1") == 192100000000
+    assert timecode("2.000001ms") == 2000001
+    for invalid in ["12:60", "1:72:03", "2.0000001ms", "1:02.0000000001", "-1ms"]:
+        with pytest.raises(argparse.ArgumentTypeError):
+            timecode(invalid)
+    assert (
+        main(
+            [
+                str(bag),
+                "-t",
+                "/image",
+                "--target",
+                "world",
+                "--at",
+                "0:00.000000020",
+                "--within",
+                "0.000001ms",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    data = json.loads(capsys.readouterr().out)
+    assert data["matches"][0]["delta_ns"] == -1
+
+
+LASER_MSG = (
+    """std_msgs/Header header
+float32 angle_min
+float32 angle_max
+float32 angle_increment
+float32 time_increment
+float32 scan_time
+float32 range_min
+float32 range_max
+float32[] ranges
+float32[] intensities
+"""
+    + HEADER
+)
+
+
+@pytest.mark.parametrize(
+    "dt, count, ns",
+    [
+        (1 / 1024, 3, 1953125),
+        (1 / 1024, 2, 976563),
+        (0, 1, 0),
+        (0, 2, None),
+        (-1, 2, None),
+        (1, 0, None),
+    ],
+)
+def test_laser_timing(tmp_path, dt, count, ns):
+    path = tmp_path / "scan.mcap"
+    with Writer(str(path), chunk_size=512) as w:
+        schema = w.register_msgdef("sensor_msgs/msg/LaserScan", LASER_MSG)
+        w.write_message(
+            "/scan",
+            schema,
+            {
+                "header": h("laser", 200),
+                "time_increment": dt,
+                "ranges": [1.0] * count,
+                "intensities": [],
+            },
+            log_time=1,
+        )
+        link = w.register_msgdef("tf2_msgs/msg/TFMessage", TF_MSG)
+        for i, stamp in enumerate([100, 200, 500_000, 1_000_000, 2_000_000]):
+            w.write_message(
+                "/tf", link, {"transforms": [tf("map", "laser", stamp)]}, log_time=2 + i
+            )
+    kwargs = {"topics": "/scan", "target": "map", "at_ns": 1, "laser_span": True}
+    if ns is None:
+        with pytest.raises(ValueError, match="LaserScan"):
+            cut(path, **kwargs)
+    else:
+        r = cut(path, **kwargs)
+        assert r.coverage_end_ns == 200 + ns
+        assert r.tf_messages == {1: 1, 2: 3, 3: 4}[count]

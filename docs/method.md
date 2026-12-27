@@ -4,7 +4,7 @@ The [TF paper, section on transform listening](https://mirrors.osuosl.org/pub/ro
 
 ## Procedure
 
-1. Read the selected messages by MCAP log time. Collect their `Header.frame_id` and exact integer `stamp`.
+1. Select observations using log time, frame index, or nearest header time. Collect their `Header.frame_id` and exact integer `stamp`.
 2. Scan both TF topics. Track the parent and static status of every child. Keep transforms within the range of requested stamps plus the nearest one on each side for each child. Record order can differ from stamp order. No outside sample further from the range can be a closer interpolation neighbor.
 3. Find the path to the target. For a static edge keep one supporting message. For a dynamic edge keep an exact sample or both bracketing samples. On sibling branches also preserve reachable shared ancestors used by [BufferCore](https://github.com/ros2/geometry2/blob/jazzy/tf2/src/buffer_core.cpp) to preserve the numerical composition order.
 4. Write the union of whole original TF envelopes with selected sensor records in log-time order. Nothing is extrapolated, restamped or synthesized. Multiple useful samples can share a single envelope. The method does not solve a minimum set-cover problem.
@@ -13,7 +13,7 @@ The implementation rejects changing parents, cycles, invalid transforms, conflic
 
 ## Input and cost
 
-Use a trusted, closed, chunk-indexed MCAP with the `ros2` profile, summary channels, statistics and plain CDR v1. Observations must start with `std_msgs/Header header` in a ROS 2 message schema. The two TF topics must contain `tf2_msgs/msg/TFMessage`. No schema code is generated. Only the header is interpreted on the sensor side.
+Use a trusted, closed, chunk-indexed MCAP with the `ros2` profile, summary channels, statistics and plain CDR v1. Observations must start with `std_msgs/Header header` in a ROS 2 message schema. The two TF topics must contain `tf2_msgs/msg/TFMessage`. No schema code is generated. The default path reads only the sensor header. With `--laser-span` the [standard LaserScan layout](https://github.com/ros2/common_interfaces/blob/rolling/sensor_msgs/msg/LaserScan.msg) also provides the range count N and time_increment. The first ray has the header stamp. The last has offset (N − 1) × time_increment, rounded outward to an integer nanosecond. The tool keeps both endpoint brackets and every interior transform on the required path. A fixed `--span` requests the same closed interval with a user-supplied duration. This preserves lookup data for downstream processing. The sensor payload stays unchanged.
 
 One complete TF scan is necessary for this implementation. A static transform might be recorded anywhere. MCAP chunks often interleave video and transforms, so the scan can decompress large amounts of data. Memory scales with selected observations, TF samples inside their stamp span, frame count and the MCAP reader's working set. The output is staged beside the destination and installed via a hard link without replacing an existing file.
 
