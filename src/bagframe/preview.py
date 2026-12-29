@@ -1,16 +1,18 @@
-"""An optional offline contact sheet using only the MCAPs just written."""
+"""Local review pages for MCAP clips and video frames."""
 
 from __future__ import annotations
 
+import json
 import struct
 import zlib
+from base64 import b64encode
 from html import escape
 
 from mcap.reader import make_reader
 
 from . import cdr
 
-_HEAD = """<!doctype html>
+_PAGE = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'">
 <title>Bagframe · Snapshot review</title>
@@ -47,11 +49,16 @@ summary{cursor:pointer;font-weight:600}
 @media(min-width:621px) and (max-width:1080px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:620px){body{padding:.75rem;font-size:15px}nav{gap:.6rem}}
 </style>
-<body>
+<body>"""
+
+_HEAD = (
+    _PAGE
+    + """
 <header><div class="line"><strong>Bagframe</strong><a href="manifest.json">JSON manifest</a></div>
 <h1>Snapshot review</h1>
 <p>Times come from the recording. A log timestamp does not establish when the controller
 received a message. Header stamps can use a different clock.</p></header>"""
+)
 
 _NUMERIC = {
     f"std_msgs/{kind}{suffix}"
@@ -265,3 +272,135 @@ def review(stage, summary):
             for part in _section(stage, summary["selector"], i, clip, len(summary["clips"])):
                 print(part, file=out)
         print("</body></html>", file=out)
+
+
+def _frame_plot(matches, width):
+    if not width or len(matches) < 2:
+        return ""
+    parts = [
+        (
+            '<div class="plot"><small>Offsets · solid = selected · ring = independent nearest '
+            "· center = request</small>"
+        )
+    ]
+    for match in matches:
+        parts.append(
+            f'<div class="offset"><code>{match["camera"]}</code>'
+            '<div class="track" aria-hidden="true">'
+        )
+        for kind, field in (("other", "nearest_delta_ns"), ("chosen", "delta_ns")):
+            if kind == "other" and match["pts"] == match["nearest_pts"]:
+                continue
+            x = 50 + 50 * match[field] / width
+            parts.append(f'<i class="{kind}" style="left:{x:.4f}%"></i>')
+        parts.append(f"</div><code>{_ms(match['delta_ns'], True)}</code></div>")
+    return "".join(parts) + "</div>"
+
+
+_VIDEO_STYLE = """
+<style>
+.plot{margin-top:.8rem;background:#fff;border:1px solid #d1ddda;border-radius:.6rem;
+ padding:.45rem .85rem .7rem}
+.offset{display:grid;grid-template-columns:4rem minmax(0,1fr) 9rem;
+ align-items:center;gap:1rem;margin-top:.25rem}
+.offset code:last-child{text-align:right}
+.track{height:1rem;background:linear-gradient(transparent 45%,#cbd7d4 45% 55%,transparent 55%);
+ position:relative}
+.track::before{content:'';position:absolute;left:50%;height:100%;border-left:1px dashed #8f4000}
+.track i{position:absolute;top:50%;transform:translate(-50%,-50%);width:.8rem;height:.8rem;
+ border-radius:50%;border:2px solid #006951;background:#fff}
+.track .chosen{background:#006951}
+@media(max-width:620px){.offset{grid-template-columns:2.7rem minmax(0,1fr) 7rem;gap:.65rem}
+.offset code{font-size:12px}}
+</style>"""
+
+
+def video_review(stage, report, inline=False):
+    """Show the clock assumptions, signed differences and actual alternative frames."""
+    head = _PAGE.replace("<body>", _VIDEO_STYLE + "\n<body>")
+    manifest = "manifest.json"
+    if inline:
+        head = head.replace("img-src 'self'", "img-src data:")
+        data = json.dumps(report, indent=2).encode()
+        manifest = "data:application/json;base64," + b64encode(data).decode("ascii")
+
+    def picture(filename, label):
+        if inline:
+            data = b64encode((stage / filename).read_bytes()).decode("ascii")
+            return f'<img src="data:image/png;base64,{data}" alt="{escape(label)}">'
+        return (
+            f'<a href="{filename}"><img src="{filename}" '
+            f'loading="lazy" alt="{escape(label)}"></a>'
+        )
+
+    lines = [
+        head,
+        (
+            '<header><div class="line"><strong>Bagframe</strong>'
+            f'<a href="{manifest}" download="manifest.json">Download JSON</a></div>'
+        ),
+        "<h1>Video snapshots</h1>",
+        "<p>Times start at each file’s first frame. Sensor capture times are unknown.</p>",
+    ]
+    if len(report["videos"]) > 1:
+        if report["align_ns"]:
+            for i, row in enumerate(report["align_ns"], 1):
+                times = " · ".join(f"cam{j} {_ms(t)}" for j, t in enumerate(row, 1))
+                lines.append(f"<p>Shared event {i} · {times}</p>")
+            if len(report["align_ns"]) == 2:
+                lines.append(
+                    "<p>Constant clock drift assumed, including outside these events.</p>"
+                )
+        else:
+            lines.append('<p class="warn">First frames assumed simultaneous.</p>')
+    mode = "Earlier or equal" if report["past"] else "Either side"
+    limit = report["sync_within_ns"]
+    constraint = f" · span ≤ {_ms(limit)}" if limit is not None else ""
+    lines.append(
+        f"<p>Reference cam1 · {mode} · within {_ms(report['within_ns'])}{constraint}</p></header>"
+    )
+    for i, snapshot in enumerate(report["snapshots"], 1):
+        t = snapshot["requested_ns"]
+        playhead = f"{t // 10**9}.{t % 10**9:09}".rstrip("0").rstrip(".")
+        lines.append(
+            f'<section id="moment-{i}"><div class="line"><h2>#{i} · {playhead} s</h2><nav>'
+        )
+        if i > 1:
+            lines.append(f'<a href="#moment-{i - 1}">Previous</a>')
+        if i < len(report["snapshots"]):
+            lines.append(f'<a href="#moment-{i + 1}">Next</a>')
+        lines.append("</nav></div>")
+        if snapshot["status"] == "missing":
+            lines.append(
+                f'<p class="warn">No match · {escape(snapshot["reason"])}</p></section>'
+            )
+            continue
+        lines.append(
+            f"<p>Selected span <strong>{_ms(snapshot['span_ns'])}</strong>"
+            f" · Independent nearest {_ms(snapshot['nearest_span_ns'])}</p>"
+        )
+        lines.append(_frame_plot(snapshot["matches"], report["within_ns"]))
+        lines.append('<div class="grid">')
+        for m in snapshot["matches"]:
+            key = m["camera"]
+            name = report["videos"][key]["name"]
+            delta = _ms(m["delta_ns"], True)
+            image = picture(m["file"], f"{name} at PTS {m['pts']}")
+            alternative = ""
+            if "nearest_file" in m:
+                nearest = picture(
+                    m["nearest_file"], f"Nearest {name} at PTS {m['nearest_pts']}"
+                )
+                alternative = (
+                    "<details><summary>Compare independent nearest "
+                    f"{_ms(m['nearest_delta_ns'], True)}</summary>{nearest}</details>"
+                )
+            lines.append(
+                f"<figure>{image}<figcaption>"
+                f"<strong>{key} · {delta}</strong> · <code>{escape(name)}</code><br>"
+                f"<small>Local {_ms(m['elapsed_ns'])} · PTS {m['pts']}</small>"
+                f"</figcaption>{alternative}</figure>"
+            )
+        lines.append("</div></section>")
+    lines.append("</body></html>")
+    (stage / "index.html").write_text("\n".join(lines), encoding="utf-8")

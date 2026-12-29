@@ -1,8 +1,52 @@
 # Bagframe
 
-**Pick a command or playhead time in a ROS 2 MCAP. Get the original camera frames, joint states and a small recording you can open offline.**
+**Find the same moment in several videos. Share one offline HTML file with the frames, their timing and any alternatives.**
 
-[![CI](https://github.com/sige0002/bagframe/actions/workflows/ci.yml/badge.svg)](https://github.com/sige0002/bagframe/actions/workflows/ci.yml) · [Dual-arm comparison](bench/snapshots.md) · [Native ROS 2 TF tests](bench/) · [How it works](docs/method.md) · [日本語](docs/ja.md)
+[![CI](https://github.com/sige0002/bagframe/actions/workflows/ci.yml/badge.svg)](https://github.com/sige0002/bagframe/actions/workflows/ci.yml) · [View the example](https://sige0002.github.io/bagframe/) · [Video guide](docs/video/) · [Timestamp comparison](bench/video.md) · [ROS 2 MCAP](#try-two-arm-snapshots) · [日本語](docs/ja.md)
+
+A grasp looks wrong around 3.7 seconds. Which wrist and overhead frames belong in the bug report? Use your own video paths below or download the [offline sample HTML](docs/video/example.html).
+
+```sh
+pip install 'bagframe[video] @ git+https://github.com/sige0002/bagframe.git'
+bagframe video top.mp4 wrist.mp4 --at 3.7 --at 5.4 --sync-within 20ms --html slip.html
+```
+
+Open `slip.html`. The images and downloadable JSON are embedded. Expand **Compare independent nearest** to inspect a frame that changed. The report includes filenames and images, so review it before sharing. A single video works too.
+
+[![A gripper approaches a block. Two camera views at the selected time, with the nearest alternative marked on the timeline.](docs/video/preview.png)](https://sige0002.github.io/bagframe/)
+
+For this [SO100 demo](docs/video/), we cropped the images and kept every other wrist frame to illustrate different frame rates. At 3.7 s the independently closest frames are 33.33 ms apart. The closest pair within 20 ms uses the overhead frame one step earlier. Both frames are now **33.33 ms before** the request. The original videos have matching presentation times.
+
+- `--at 1:23.456` uses the first camera's elapsed time. Repeat for a batch. Times start at the first displayed frame of each video. **If recordings started separately**, mark a shared event, e.g. `--align 2.0 2.35`. Two events can model constant drift. Camera exposure times remain unknown.
+- By default each camera contributes its closest frame within ±50 ms. `--past` excludes later frames. `--sync-within 20ms` searches all cameras jointly, minimizing the largest distance from the request while respecting the span. Set `--within` to control that trade-off.
+- Omit output options for a dry run, or use `--out-dir case` for separate PNG, JSON and HTML files. If a time cannot be matched, the batch fails. `--allow-gaps` marks the missing times and keeps going. Limits stay fixed.
+
+On [six real robot recordings](bench/video.md), at **17,310** joint-state logging times, we required each camera record within ±50 ms and the group within 20 ms. Independent nearest matching passed 9,642 queries. Trying each nearest camera as a reference raised this to 14,870. Bagframe and exhaustive search each found **15,859**, comprising **4,417 distinct groups**. All 989 additional matches over trying each nearest reference came from the three-camera recordings. The two-camera results tied. At a 40 ms span the gain over that reference approach shrank to 23. These are offline selections by recorder time. They cannot establish what the robot saw.
+
+## Already have timestamps?
+
+Give `Timeline` sorted timestamp arrays on a shared clock. It returns the indices into your original data. No video or ROS files are required.
+
+```python
+from bagframe import Timeline
+
+line = Timeline.from_seconds({"wrist": [0.006, 0.013], "overhead": [0.007, 0.015]})
+moment = line.at_seconds(0.010, within=0.004, sync_within=0.002)
+for sample in moment.matches:
+    print(sample.source, sample.index, sample.delta_ns)
+# wrist 0 -4000000
+# overhead 0 -3000000
+```
+
+For integer nanoseconds use `Timeline(streams).at(t_ns, within_ns=..., sync_within_ns=...)` directly to preserve the original precision.
+
+[Clock assumptions, time selection and video API](docs/video/) · [Comparison code and datasets](bench/video.md)
+
+## Inspect a ROS 2 command
+
+**Pick a command or playhead time in a ROS 2 MCAP. Get the original camera messages, joint states and a small recording you can open offline.**
+
+[Dual-arm comparison](bench/snapshots.md) · [Native ROS 2 TF tests](bench/) · [How it works](docs/method.md)
 
 Python 3.10+, one indexed MCAP and no ROS installation. Bagframe keeps original messages. You choose which topics need transforms and how far apart their timestamps may be.
 
@@ -191,7 +235,7 @@ On **80 cuts from four public recordings**, we loaded the original and each clip
 
 All-static padding also works here. Bagframe picked the context automatically and wrote 12.2% fewer total bytes than that control. For static-only GreenBot the last-message option already sufficed. The [benchmark](bench/) includes two longer padding controls, every per-window result and reproduction commands. A direct indexed filter can be faster. Bagframe scans the full TF history.
 
-## Scope
+## MCAP scope
 
 Each MCAP contains the selected data messages and whole supporting TF envelopes, with their original payloads, log and publish times, sequence numbers, schemas and channel metadata. A single TF message may contain unrelated transforms. Check the contents before sharing. File-level metadata, attachments, robot descriptions and unselected topics are omitted.
 
@@ -202,7 +246,7 @@ This is for offline lookups with sufficient buffer history. A supporting message
 ## Develop
 
 ```sh
-pip install -e '.[test]'
+pip install -e '.[test,video]'
 pytest -q
 ruff check .
 ```

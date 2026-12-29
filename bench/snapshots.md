@@ -4,6 +4,8 @@
 
 We used four public [DualArxR5a T-shirt folding recordings](https://huggingface.co/datasets/io-intelligence/FoldingTShirt_DualArxR5a_Samples/tree/8b69c5b0fea2f6d923380416244dd47709ff3430). Each query fixes one original `io_teleop/joint_cmd` message, including its payload and log time T. Find one message from each of the four camera topics and `io_teleop/joint_states`. Every selected message must be **logged in [T − 100 ms, T]** and the five ROS header stamps must fit in a **40 ms span**. The command is separate. We chose these limits after looking at the smallest file and repeated the test on three more files and at two other spans.
 
+**Source availability.** The anonymous download of the pinned DualArxR5a source returned HTTP 401 at the latest recheck. The [two bundled snapshots](../docs/dual/) remain available. The [separate timestamp benchmark](video.md) uses different public sources.
+
 ### Try one real command
 
 Download just the pilot file (145 MB). Run the second command without `--out-dir` and `--preview` for a dry run.

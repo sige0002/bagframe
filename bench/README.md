@@ -1,5 +1,7 @@
 # Offline TF benchmark
 
+[Video and timestamp matching](video.md) includes the pandas, reference-camera and exhaustive controls.
+
 [New command-time tests](snapshots.md) cover four cameras, joint states, exact commands and 100 scans with mobile-robot controls.
 
 Each recording contributes ten sensor messages at the centers of the chronological deciles. At each anchor we cut `[log_time, log_time + width)` at widths of 1 ms and 100 ms. We query its target frame for every retained sensor message at that message's `header.stamp`, using its `header.frame_id` as the source frame. The widths overlap, so a message can contribute a query to each width.

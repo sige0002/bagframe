@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
-import tempfile
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import Recording, cut, describe
+from .output import batch as save_batch
 
 
 def seconds(value: str) -> int:
@@ -49,8 +48,6 @@ def timecode(value: str) -> int:
 def _batch(args, key, times, folder, preview):
     if args.pop("output") is not None:
         raise ValueError("Use --out-dir for multiple clips, or omit output for a dry run")
-    if folder is not None and os.path.lexists(folder):
-        raise FileExistsError(f"Refusing to replace {folder}")
     recording = Recording(
         args.pop("source"), dynamic=args.pop("dynamic"), static=args.pop("static")
     )
@@ -64,31 +61,21 @@ def _batch(args, key, times, folder, preview):
             reports.append({"file": name, "selection_ns": query, "report": asdict(result)})
         return {"selector": key, "clips": reports}
 
-    if folder is None:
-        return collect(None)
-    # Never publish a partial set because a later query lacks an observation
-    # or transform. Do not replace a concurrently created directory or file.
-    with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".bagframe-") as tmp:
-        stage = Path(tmp)
-        summary = collect(stage)
-        if preview:
-            from .preview import review
-
-            review(stage, summary)
-        manifest = "manifest.json"
-        (stage / manifest).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        folder.mkdir()
-        for path in stage.iterdir():
-            if path.name != manifest:
-                os.link(path, folder / path.name)
-        os.link(stage / manifest, folder / manifest)
-        return summary
+    if preview:
+        from .preview import review
+    return save_batch(folder, collect, review if preview else None)
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "video":
+        from .video_cli import video_main
+
+        return video_main(argv[1:], timecode)
     p = argparse.ArgumentParser(
         prog="bagframe",
         description="Extract ROS 2 MCAP snapshots and their original TF samples.",
+        epilog="For ordinary video files, see bagframe video --help.",
     )
     p.add_argument("source", metavar="IN.mcap")
     p.add_argument("output", nargs="?", metavar="OUT.mcap", help="Omit for a dry run")
