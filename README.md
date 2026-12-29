@@ -21,7 +21,9 @@ For this [SO100 demo](docs/video/), we cropped the images and kept every other w
 - By default each camera contributes its closest frame within ±50 ms. `--past` excludes later frames. `--sync-within 20ms` searches all cameras jointly, minimizing the largest distance from the request while respecting the span. Set `--within` to control that trade-off.
 - Omit output options for a dry run, or use `--out-dir case` for separate PNG, JSON and HTML files. If a time cannot be matched, the batch fails. `--allow-gaps` marks the missing times and keeps going. Limits stay fixed.
 
-On [six real robot recordings](bench/video.md), at **17,310** joint-state logging times, we required each camera record within ±50 ms and the group within 20 ms. Independent nearest matching passed 9,642 queries. Trying each nearest camera as a reference raised this to 14,870. Bagframe and exhaustive search each found **15,859**, comprising **4,417 distinct groups**. All 989 additional matches over trying each nearest reference came from the three-camera recordings. The two-camera results tied. At a 40 ms span the gain over that reference approach shrank to 23. These are offline selections by recorder time. They cannot establish what the robot saw.
+On [six robot recordings](bench/video.md), we queried **17,310** joint-state log times with a ±50 ms window and a 20 ms span. **Trying every frame in the window as a reference, Bagframe and exhaustive search tied at 15,859 matches.** Independent nearest found 9,642. Trying only each camera’s nearest frame as a reference found 14,870. The 989 extra matches apply only to that narrower comparison, all on three-camera recordings.
+
+Bagframe and the method using every reference selected identical timestamps 15,693 times. Bagframe brought the farthest frame closer to the request 165 times, widening the camera span in 160 of those cases. One more group differed on a tie-break. **Across all 15,859 matches the mean reduction in worst distance was 0.070 ms.** Bagframe selected 4,417 distinct groups. These are offline comparisons using recorder time. Camera exposure times remain unknown.
 
 ## Already have timestamps?
 

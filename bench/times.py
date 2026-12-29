@@ -93,18 +93,47 @@ def center(row, t):
     return max(abs(v - t) for v in row)
 
 
+def score(row, t):
+    return (
+        center(row, t),
+        spread(row),
+        min(row),
+        tuple((abs(x - t), x) for x in row),
+    )
+
+
+def best(rows, t, span):
+    valid = (row for row in rows if spread(row) <= span)
+    return min(valid, key=lambda row: score(row, t), default=None)
+
+
 def exhaustive(windows, t, span):
-    valid = (r for r in itertools.product(*windows) if spread(r) <= span)
+    return best(itertools.product(*windows), t, span)
 
-    def score(row):
-        return (
-            center(row, t),
-            spread(row),
-            min(row),
-            tuple((abs(x - t), x) for x in row),
-        )
 
-    return min(valid, key=score, default=None)
+def by_reference(windows, anchor):
+    return tuple(min(w, key=lambda x: (abs(x - anchor), x)) for w in windows)
+
+
+def all_references(windows, direct, t, span):
+    # Also keep independent nearest as an option. Try all frames, even
+    # when it already passed. Use the same ranking as exhaustive search.
+    anchors = itertools.chain.from_iterable(windows)
+    candidate_rows = (by_reference(windows, anchor) for anchor in anchors)
+    return best(itertools.chain((direct,), candidate_rows), t, span)
+
+
+def check_reference_control():
+    # Four-camera illustration in video.md. Every reference leads to a
+    # different frame in the third or fourth stream than the feasible tuple.
+    windows = [[2], [12], [0, 11], [3, 14]]
+    t, span = 2, 10
+    assert all_references(windows, by_reference(windows, t), t, span) is None
+    exact = exhaustive(windows, t, span)
+    assert exact == (2, 12, 11, 3)
+    line = Timeline({str(i): row for i, row in enumerate(windows)})
+    result = line.at(t, within_ns=12, sync_within_ns=span)
+    assert tuple(m.time_ns for m in result.matches) == exact
 
 
 def measure(label, streams, queries):
@@ -115,11 +144,14 @@ def measure(label, streams, queries):
         joined = anchored = accepted = possible = 0
         added_errors, worst, baseline_worst, unique = [], [], [], set()
         candidate_bound = combinations = 0
+        same = tie_break = narrower = 0
+        gaps = []
         for t, direct in zip(queries, nearest):
             windows = [
                 ts[bisect_left(ts, t - WIDTH) : bisect_right(ts, t + WIDTH)]
                 for ts in streams.values()
             ]
+            assert all(windows) == (None not in direct)
             if all(windows):
                 candidate_bound += sum(map(len, windows))
                 combinations += prod(map(len, windows))
@@ -136,8 +168,19 @@ def measure(label, streams, queries):
                 worst.append(center(expected, t))
                 baseline_worst.append(center(direct, t))
             if None in direct:
+                assert expected is None
                 continue
             possible += 1
+            expanded = all_references(windows, direct, t, span)
+            if expanded is not None:
+                assert expected is not None and score(expected, t) <= score(expanded, t)
+                if expected == expanded:
+                    same += 1
+                elif center(expected, t) == center(expanded, t):
+                    tie_break += 1
+                else:
+                    gaps.append(center(expanded, t) - center(expected, t))
+                    narrower += int(spread(expanded) < spread(expected))
             if spread(direct) <= span:
                 joined += 1
                 anchored += 1
@@ -145,15 +188,13 @@ def measure(label, streams, queries):
 
             # Try *every* independently nearest camera as reference. Keep each
             # other camera's closest sample to it inside the same outer window.
-            if any(
-                spread(tuple(min(w, key=lambda x, a=a: (abs(x - a), x)) for w in windows))
-                <= span
-                for a in direct
-            ):
+            if any(spread(by_reference(windows, a)) <= span for a in direct):
                 anchored += 1
             if expected is not None:
                 added_errors.append(center(expected, t) - center(direct, t))
 
+        expanded_count = same + tie_break + len(gaps)
+        assert joined <= anchored <= expanded_count <= accepted <= possible
         yield {
             "recording": label,
             "cameras": len(streams),
@@ -162,6 +203,13 @@ def measure(label, streams, queries):
             "in_window": possible,
             "pandas_nearest": joined,
             "nearest_plus_references": anchored,
+            "all_references": expanded_count,
+            "all_references_same_tuple": same,
+            "all_references_farther": len(gaps),
+            "all_references_narrower_when_farther": narrower,
+            "all_references_tie_break": tie_break,
+            "all_references_total_extra_ns": sum(gaps),
+            "all_references_max_extra_ns": max(gaps, default=0),
             "bagframe_and_exhaustive": accepted,
             "distinct_groups": len(unique),
             "nearest_median_on_accepted_ms": round(median(baseline_worst) / MS, 3)
@@ -180,6 +228,7 @@ def main():
     parser.add_argument("folder", type=Path)
     parser.add_argument("--tum", action="store_true")
     args = parser.parse_args()
+    check_reference_control()
     out = None
     for key in [*BAGS, *(TUM if args.tum else {})]:
         if key in TUM:
